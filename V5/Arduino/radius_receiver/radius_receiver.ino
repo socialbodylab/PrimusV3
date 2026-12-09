@@ -1235,7 +1235,7 @@ void loop() {
   // Refill the VS1053 FIFO right after Marius — BLE housekeeping can take
   // long enough that waiting for the next full loop pass risks a dropout.
   audioUpdate();
-  fxUpdate();        // FX smoothing/LFO + deferred SCI writes (≤ 1 write / 20 ms)
+  fxUpdate();        // FX smoothing/LFO/varispeed + deferred SCI writes (200 Hz tick)
   fxSerialPoll();    // bench console: "fx pan -50", "fx reset", "fx show"
 
   {

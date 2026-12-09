@@ -250,6 +250,12 @@ class FxHeaderContracts(unittest.TestCase):
         self.assertIn("& 0xFFFEUL) | ch", body)  # keep the stereo flag bit
         self.assertIn("#define FX_RATE_MAX_HZ   65534UL", self.fx)
 
+    def test_track_start_reapplies_varispeed(self):
+        # The chip reloads the WAV header rate on every start/loop restart;
+        # audio.h must notify fx.h so the speed is restored at once.
+        self.assertEqual(self.audio.count("if (_audioTrackStartHook) _audioTrackStartHook();"), 2)
+        self.assertIn("_audioTrackStartHook = _fxOnTrackStart;", self.fx)
+
     def test_reset_hook_writes_nothing(self):
         # Called right after reset()/sineTest() — DREQ may still be low.
         body = function_body(self.fx, "static void _fxOnChipReset(")

@@ -111,6 +111,9 @@ static const FxParamInfo FX_PARAMS[FX_PARAM_COUNT] = {
 #define FX_RATE_MIN_HZ   4000UL
 #define FX_RATE_MAX_HZ   65534UL
 #define FX_RATE_CHECK_MS 100
+// After a track start / loop restart, read SCI_AUDATA every tick for this
+// long so the header-rate reload is caught within ~one tick (loop blip fix).
+#define FX_RATE_FAST_WINDOW_MS 400
 
 static float    _fxTarget[FX_PARAM_COUNT];   // requested values
 static float    _fxValue[FX_PARAM_COUNT];    // smoothed values actually applied
@@ -136,6 +139,7 @@ static float    _fxVibPhase = 0.0f;
 static uint16_t _fxRateLastWritten = 0;   // 0 = unknown → read back first
 static bool     _fxRateManaged = false;   // we have moved the rate off the header value
 static uint32_t _fxRateLastCheckMs = 0;
+static uint32_t _fxRateFastUntil = 0;
 
 static bool _fxIsContinuous(uint8_t p) {
   return p == FX_LEVEL || p == FX_PAN;
@@ -323,12 +327,20 @@ static void _fxApplyRate(uint32_t now) {
 
   uint16_t cur = 0;
   bool haveCur = false;
-  if (_fxRateLastWritten == 0 || (uint32_t)(now - _fxRateLastCheckMs) >= FX_RATE_CHECK_MS) {
+  bool fast = (int32_t)(now - _fxRateFastUntil) < 0;
+  if (_fxRateLastWritten == 0 || fast ||
+      (uint32_t)(now - _fxRateLastCheckMs) >= FX_RATE_CHECK_MS) {
     _fxRateLastCheckMs = now;
     cur = _musicMaker.sciRead(VS1053_REG_AUDATA);
     haveCur = true;
     // A track start / loop restart reloaded the header rate behind us.
-    if (cur != _fxRateLastWritten) _fxRateLastWritten = 0;
+    if (cur != _fxRateLastWritten) {
+      _fxRateLastWritten = 0;
+      // Caught the reload — the rewrite below fixes it, so stop fast polling
+      // (only while the chip shows the header rate, not before it loads it).
+      uint32_t hdr = _audioSampleRate ? _audioSampleRate : 44100UL;
+      if (fast && (uint32_t)(cur & 0xFFFE) == (hdr & 0xFFFEUL)) _fxRateFastUntil = now;
+    }
   }
   uint16_t ch = haveCur ? (cur & 0x0001) : (_fxRateLastWritten & 0x0001);
   uint32_t base = _audioSampleRate ? _audioSampleRate : 44100UL;
@@ -344,6 +356,13 @@ static void _fxApplyRate(uint32_t now) {
   _fxRateManaged = want;   // once back at 1.0 and written, stop managing
 }
 
+// audio.h hook: a track just started or looped — the chip is about to load
+// the header rate. Poll every tick for a short window and re-apply at once.
+static void _fxOnTrackStart() {
+  _fxRateFastUntil = millis() + FX_RATE_FAST_WINDOW_MS;
+  _fxRateLastCheckMs = 0;
+}
+
 static bool _fxLfoActive() {
   return _fxValue[FX_TREMOLO_DEPTH] > 0.0f || _fxValue[FX_AUTOPAN_DEPTH] > 0.0f;
 }
@@ -355,12 +374,17 @@ void fxInit() {
   }
   _audioVolumeHook = _fxWriteVolume;
   _audioResetHook  = _fxOnChipReset;
+  _audioTrackStartHook = _fxOnTrackStart;
   _fxOnChipReset();
 }
 
 // Main-loop tick. Cheap when idle: returns immediately unless a tick is due.
 void fxUpdate() {
   uint32_t now = millis();
+  // Right after a track start / loop restart, re-check the rate on every
+  // loop pass (not just every tick) so the header-rate blip is as short as
+  // the main loop allows.
+  if ((int32_t)(now - _fxRateFastUntil) < 0) _fxApplyRate(now);
   if ((uint32_t)(now - _fxLastTickMs) < FX_TICK_MS) return;
   float dt = (now - _fxLastTickMs) / 1000.0f;
   if (dt > 0.2f) dt = 0.2f;

@@ -80,6 +80,9 @@ static void _muteChip() {
 
 // Any reset clears SCI_BASS / SCI_MODE extras — fx.h re-applies its state.
 static void (*_audioResetHook)() = nullptr;
+// Every track start and loop restart re-sends the WAV header, and the chip
+// reloads the header sample rate — fx.h re-applies varispeed immediately.
+static void (*_audioTrackStartHook)() = nullptr;
 
 static void _cancelPlayback() {
   // Aborting a WAV mid-stream leaves the decoder holding stale stream
@@ -191,6 +194,7 @@ bool audioPlay(const char* filename, uint8_t volume, uint16_t duration = 0) {
   } else {
     Serial.print("[Audio] Playing: ");
     Serial.println(filename);
+    if (_audioTrackStartHook) _audioTrackStartHook();
     _notifyTrack(TRACK_STATE_PLAYING);
   }
   return ok;
@@ -271,6 +275,7 @@ void audioUpdate() {
       snprintf(trackPath, sizeof(trackPath), "%s%s",
                _audioCurrentFile[0] == '/' ? "" : "/", _audioCurrentFile);
       if (_musicMaker.startPlayingFile(trackPath)) {
+        if (_audioTrackStartHook) _audioTrackStartHook();
         _notifyTrack(TRACK_STATE_PLAYING);
       }
     } else if (_audioCurrentFile[0] != '\0') {
