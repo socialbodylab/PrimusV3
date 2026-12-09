@@ -46,12 +46,13 @@ class ConfigContracts(unittest.TestCase):
     # (show-info-caps opcode/len contract omitted — that caps format is npuckett's.)
 
     def test_battery_monitor_and_caps_for_rv1(self):
-        # HUZZAH32 (rv1) has the A13 half-divider; the define gates battery.h
-        # and adds B to the capability feature string.
+        # HUZZAH32 (rv1) has the A13 VBAT/2 divider; RADIUS_BATTERY_MONITOR
+        # gates battery.h, and the caps advertise B (battery via PRS).
         config = read_source("config.h")
-        self.assertRegex(config, r"#define\s+BOARD_BATTERY_MONITOR\s+1")
-        self.assertRegex(config, r"#define\s+BOARD_BATTERY_PIN\s+A13")
-        self.assertIn('"RIHASB"', config)  # V1 caps advertise battery (B)
+        self.assertRegex(config, r"#define\s+RADIUS_BATTERY_MONITOR\s+1")
+        battery = read_source("battery.h")
+        self.assertRegex(battery, r"#define\s+RADIUS_BATTERY_PIN\s+A13")
+        self.assertIn('"RIHASB"', config)
 
     def test_radius_show_port_matches_sender(self):
         # Lane model: Radius audio rides the Show lane (PORT_SHOW_DEFAULT in
@@ -94,13 +95,17 @@ class ReceiverSketchContracts(unittest.TestCase):
         self.assertIn('prefs.putString("characterName"', self.ino)
         self.assertIn('prefs.putString("performerName"', self.ino)
 
-    def test_battery_tick_skips_active_playback(self):
-        # Battery sampling blocks ~16 ms and Radius audio is main-loop fed
-        # (no DREQ interrupt) — sampling mid-track underruns the VS1053.
+    def test_battery_sampling_never_blocks_audio(self):
+        # Radius audio is main-loop fed (no DREQ interrupt); the VS1053 FIFO
+        # drains in ~11.6 ms. Battery sampling must be exactly one ADC
+        # one-shot per PRS tick — no multi-sample loops, no delay().
         self.assertIn('#include "battery.h"', self.ino)
-        self.assertRegex(
-            self.ino,
-            r"if\s*\(!audioIsPlaying\(\)\)\s*\{\s*\n\s*batteryTelemetryTick")
+        self.assertIn("radiusBatterySample(wifiConnected);", self.ino)
+        battery = read_source("battery.h")
+        body = function_body(battery, "static void radiusBatterySample(")
+        self.assertEqual(body.count("analogReadMilliVolts("), 1)
+        self.assertNotIn("delay(", body)
+        self.assertNotIn("batteryTelemetryTick", self.ino)
 
 
 class FtpHeaderContracts(unittest.TestCase):

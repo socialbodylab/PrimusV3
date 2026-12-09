@@ -101,6 +101,20 @@ FPS_LISTEN_PORT = PORT_WATCH  # alias: Watch lane listen default
 FPS_MAGIC = b"PFP"
 BATTERY_MAGIC = b"PBT"
 TRACK_MAGIC = b"PTR"
+RADIUS_STATUS_MAGIC = b"PRS"
+
+# PRS status flag bits (Radius firmware 4.16+). Bits shared with the Primus
+# PST flag word keep the same positions; 0x0100+ are Radius-specific.
+RADIUS_STATUS_FLAG_WIFI = 0x0001
+RADIUS_STATUS_FLAG_STATIC_IP = 0x0002
+RADIUS_STATUS_FLAG_TEST_ACTIVE = 0x0008
+RADIUS_STATUS_FLAG_BATTERY_VALID = 0x0080
+RADIUS_STATUS_FLAG_SD_READY = 0x0100
+RADIUS_STATUS_FLAG_FTP_RUNNING = 0x0200
+RADIUS_STATUS_FLAG_AUDIO_PLAYING = 0x0400
+RADIUS_STATUS_FLAG_AUDIO_LOOPING = 0x0800
+RADIUS_STATUS_FLAG_MARIUS_CONFIGURED = 0x1000
+RADIUS_STATUS_FLAG_MARIUS_CONNECTED = 0x2000
 
 BATTERY_POWER_MODE_BATTERY = 0
 BATTERY_POWER_MODE_CHARGING = 1
@@ -190,9 +204,22 @@ class ArtNetSender:
             except OSError:
                 pass
             self.sock = None
+        self._sock_bind_mode = None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if bind_source and self.source_ip:
             self.sock.bind((self.source_ip, 0))
+        # Remember how this socket was opened so send_output can reuse it
+        # instead of paying socket()+bind()+close() on every DMX frame.
+        self._sock_bind_mode = bool(bind_source and self.source_ip)
+
+    def _close_socket_unlocked(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self._sock_bind_mode = None
 
     @staticmethod
     def _route_retryable(error):
@@ -216,12 +243,7 @@ class ArtNetSender:
     def disconnect(self):
         with self._io_lock:
             self.connected = False
-            if self.sock:
-                try:
-                    self.sock.close()
-                except OSError:
-                    pass
-                self.sock = None
+            self._close_socket_unlocked()
 
     def _build_packet(self, universe, rgb_data):
         if len(rgb_data) % 2 != 0:
@@ -248,12 +270,21 @@ class ArtNetSender:
                 if bind_source and not self.source_ip:
                     continue
                 try:
-                    self._open_socket_unlocked(bind_source=bind_source)
+                    # Reuse the open socket when its bind mode matches:
+                    # reopening per send costs socket()+bind()+close() for
+                    # every DMX frame (thousands of syscalls/second on a
+                    # full fleet) and randomizes the UDP source port.
+                    wanted = bool(bind_source and self.source_ip)
+                    if self.sock is None or getattr(self, "_sock_bind_mode", None) != wanted:
+                        self._open_socket_unlocked(bind_source=bind_source)
                     self.sock.sendto(pkt, (self.ip, self.dest_port))
                     self.last_error = None
                     return True
                 except OSError as exc:
                     self.last_error = str(exc) or "UDP send failed"
+                    # The socket may be poisoned (interface gone) — drop it
+                    # so the next attempt starts fresh.
+                    self._close_socket_unlocked()
                     if bind_source and self.source_ip and self._route_retryable(exc):
                         self._prefer_unbound_send = True
                         continue
@@ -326,6 +357,47 @@ def parse_pfp_packet(raw):
     return {
         "fps": (raw[3] << 8) | raw[4],
         "pkt_rate": (raw[5] << 8) | raw[6],
+    }
+
+
+def parse_prs_packet(raw):
+    """Parse a 17-byte PRS Radius status packet (firmware 4.16+).
+
+    Layout: 'PRS', version=1, sequence u16 BE, uptime u32 BE, flags u16 BE,
+    RSSI int8, battery power mode u8, battery mV u16 BE, battery pct
+    (255 = unavailable). Returns dict or None.
+    """
+    if len(raw) < 17 or raw[:3] != RADIUS_STATUS_MAGIC:
+        return None
+    if raw[3] != 1:
+        return None
+    flags = (raw[10] << 8) | raw[11]
+    rssi = raw[12] - 256 if raw[12] > 127 else raw[12]
+    power_mode = raw[13]
+    battery_mv = (raw[14] << 8) | raw[15]
+    battery_pct = raw[16]
+    battery_valid = bool(flags & RADIUS_STATUS_FLAG_BATTERY_VALID)
+    mode_label = BATTERY_POWER_MODE_LABELS.get(power_mode, "unavailable")
+    return {
+        "sequence": (raw[4] << 8) | raw[5],
+        "uptime_seconds": (raw[6] << 24) | (raw[7] << 16) | (raw[8] << 8) | raw[9],
+        "status_flags": flags,
+        "rssi_dbm": rssi,
+        "wifi_connected": bool(flags & RADIUS_STATUS_FLAG_WIFI),
+        "static_ip_active": bool(flags & RADIUS_STATUS_FLAG_STATIC_IP),
+        "test_mode_active": bool(flags & RADIUS_STATUS_FLAG_TEST_ACTIVE),
+        "sd_ready": bool(flags & RADIUS_STATUS_FLAG_SD_READY),
+        "ftp_running": bool(flags & RADIUS_STATUS_FLAG_FTP_RUNNING),
+        "audio_playing": bool(flags & RADIUS_STATUS_FLAG_AUDIO_PLAYING),
+        "audio_looping": bool(flags & RADIUS_STATUS_FLAG_AUDIO_LOOPING),
+        "marius_configured": bool(flags & RADIUS_STATUS_FLAG_MARIUS_CONFIGURED),
+        "marius_connected": bool(flags & RADIUS_STATUS_FLAG_MARIUS_CONNECTED),
+        "battery_power_mode": mode_label,
+        "battery_mv": battery_mv if battery_valid and battery_mv > 0 else None,
+        "battery_pct": battery_pct if battery_valid and battery_pct <= 100 else None,
+        "battery_warning": (
+            BATTERY_WARNING_MESSAGES.get(mode_label) if battery_valid else None
+        ),
     }
 
 
@@ -557,7 +629,17 @@ class PrimusTelemetryListener:
             if self._fresh(entry, "_pbt_ts", now):
                 public.update(entry.get("_pbt_public", {}))
 
-        if self._fresh(entry, "_ptr_ts", now):
+        # PRS is the Radius status packet; Radius nodes never send PST, so
+        # there is no precedence conflict — it simply layers battery/flags
+        # on top of whatever PTR/PFP provided.
+        if self._fresh(entry, "_prs_ts", now):
+            public.update(entry.get("_prs_public", {}))
+
+        # 0x8302 ArtAudioStatus is event-driven (sent only on state change),
+        # so its state persists until the next change rather than expiring
+        # like the 1 Hz PTR heartbeat. A dead node still goes stale as a
+        # whole via entry["ts"], which the 1 Hz PRS packet keeps fresh.
+        if entry.get("_ptr_event") or self._fresh(entry, "_ptr_ts", now):
             public["playback_state"] = entry.get("_ptr_state", 0)
             public["current_track"] = entry.get("_ptr_track", "")
 
@@ -737,12 +819,19 @@ class PrimusTelemetryListener:
             entry["_pfp_pkt_rate"] = parsed["pkt_rate"]
             self._touch_entry(entry, "_pfp_ts", timestamp)
 
-    def _record_ptr(self, ip, playback_state, current_track, timestamp):
+    def _record_ptr(self, ip, playback_state, current_track, timestamp, event_driven=False):
         with self.lock:
             entry = self.data.setdefault(ip, {})
+            entry["_ptr_event"] = bool(event_driven)
             entry["_ptr_state"] = playback_state
             entry["_ptr_track"] = current_track
             self._touch_entry(entry, "_ptr_ts", timestamp)
+
+    def _record_prs(self, ip, parsed, timestamp):
+        with self.lock:
+            entry = self.data.setdefault(ip, {})
+            entry["_prs_public"] = dict(parsed)
+            self._touch_entry(entry, "_prs_ts", timestamp)
 
     def _handle_packet(self, raw, ip):
         timestamp = self._now()
@@ -766,7 +855,8 @@ class PrimusTelemetryListener:
             # 0x8302 ArtAudioStatus from Radius — event-driven now-playing for
             # DeviceManager (the firmware PTR heartbeat was removed). Same
             # playback_state/current_track shape as PTR, so reuse that path.
-            self._record_ptr(ip, status["playback_state"], status["current_track"], timestamp)
+            self._record_ptr(ip, status["playback_state"], status["current_track"],
+                             timestamp, event_driven=True)
             return
         if len(raw) >= 3 and raw[:3] == TRACK_MAGIC:
             if len(raw) < 5:
@@ -776,6 +866,13 @@ class PrimusTelemetryListener:
             name_len = raw[4]
             name = raw[5:5 + name_len].decode("utf-8", errors="replace") if name_len else ""
             self._record_ptr(ip, state, name, timestamp)
+            return
+        if len(raw) >= 3 and raw[:3] == RADIUS_STATUS_MAGIC:
+            parsed = parse_prs_packet(raw)
+            if parsed is None:
+                self._record_malformed_packet(ip)
+                return
+            self._record_prs(ip, parsed, timestamp)
             return
         if len(raw) >= 3 and raw[:3] == FPS_MAGIC:
             parsed = parse_pfp_packet(raw)
@@ -787,12 +884,27 @@ class PrimusTelemetryListener:
             return
 
     def run(self):
+        error_count = 0
         while self.running:
             try:
                 raw, addr = self._sock.recvfrom(256)
             except socket.timeout:
                 continue
-            self._handle_packet(raw, addr[0])
+            except OSError:
+                # Interface drop/switch mid-show must not kill the only
+                # telemetry listener — the whole fleet would read offline
+                # until restart. Back off briefly and keep receiving.
+                if self.running:
+                    time.sleep(0.5)
+                continue
+            try:
+                self._handle_packet(raw, addr[0])
+            except Exception:
+                error_count += 1
+                if error_count <= 5 or error_count % 100 == 0:
+                    import traceback
+                    print(f"ERROR: telemetry packet handling failed (#{error_count}):")
+                    traceback.print_exc()
 
     TELEMETRY_STALE_SECONDS = 12.0
     TELEMETRY_ONLINE_SECONDS = 3.0
@@ -804,6 +916,16 @@ class PrimusTelemetryListener:
             if entry and (now - entry.get("ts", 0)) < self.TELEMETRY_STALE_SECONDS:
                 return self._merge_public_entry(entry, now)
         return None
+
+    def forget(self, ip):
+        """Drop accumulated telemetry for a removed device.
+
+        Without this, a device removed and re-added at the same IP inherits
+        the previous record's loss/reboot/sequence counters, corrupting the
+        diagnostics an operator uses to judge whether a receiver is flaky.
+        """
+        with self.lock:
+            self.data.pop(ip, None)
 
     def get_telemetry_status(self, ip):
         """Return (fresh_entry_or_none, age_seconds_or_none, receiver_online)."""
@@ -887,6 +1009,10 @@ class RadiusTelemetryListener:
                 raw, addr = self._sock.recvfrom(256)
             except socket.timeout:
                 continue
+            except OSError:
+                if self.running:
+                    time.sleep(0.5)
+                continue
             status = parse_audio_status_packet(raw) or parse_track_packet(raw)
             if status is not None:
                 with self.lock:
@@ -916,6 +1042,14 @@ class RadiusTelemetryListener:
                     entry = self.data.setdefault(addr[0], {})
                     entry.update({"fps": fps, "pkt_rate": pkt, "ts": time.monotonic()})
                 netlog.log_fps(addr[0], fps, pkt)
+                continue
+            if len(raw) >= 17 and raw[:3] == RADIUS_STATUS_MAGIC:
+                parsed = parse_prs_packet(raw)
+                if parsed:
+                    with self.lock:
+                        entry = self.data.setdefault(addr[0], {})
+                        entry.update(parsed)
+                        entry["ts"] = time.monotonic()
 
     def get(self, ip):
         with self.lock:
@@ -1089,8 +1223,20 @@ def _discover_artnet_nodes_unlocked(known_ips=None, timeout=3.5, interface=None,
             if capabilities.get("ip_mode") == "static" and not capabilities.get("static_ip"):
                 capabilities["static_ip"] = ip
 
+            # ArtPollReply carries the node MAC at bytes 201-206. It is the
+            # only identity that survives DHCP renewals and renames, so it
+            # becomes the stable device_uid (with an ip: fallback for
+            # manually-added or truncated-reply nodes).
+            mac = None
+            if len(raw) >= 207:
+                mac_bytes = raw[201:207]
+                if any(mac_bytes):
+                    mac = ":".join(f"{b:02x}" for b in mac_bytes)
+
             nodes[ip] = {
                 "ip": ip,
+                "mac": mac,
+                "device_uid": mac or f"ip:{ip}",
                 "short_name": short_name,
                 "long_name": long_name,
                 "node_report": node_report,
@@ -1210,6 +1356,7 @@ def _parse_radius_capabilities(node_report, short_name="", long_name=""):
         "output_config": False,
         "audio": False,
         "ftp": False,
+        "battery": False,
     }
     parts = _parse_radius_capability_parts(node_report)
     if not parts:
@@ -1239,6 +1386,7 @@ def _parse_radius_capabilities(node_report, short_name="", long_name=""):
         caps["audio"] = "A" in features
         caps["ftp"] = caps["ftp"] or "F" in features or "A" in features
         caps["show_info"] = "S" in features
+        caps["battery"] = "B" in features
     return caps
 
 
@@ -2497,6 +2645,8 @@ def _query_show_info_unlocked(ip, timeout=0.35, sock=None, source_ip=None, port=
 # ======================================================================
 
 def send_audio_cmd(ip, cmd, filename="", volume=100, duration=0, delay_ms=0, source_ip=None, dest_port=None):
+    # 64-char filename limit matches firmware 4.18+ buffers and the PTR
+    # telemetry clamp. Firmware 4.17 and earlier truncates at 32 on receive.
     name_bytes = filename.encode("ascii", errors="replace")[:64] + b'\x00'
     # Trailing u16s after the filename null: [duration][delay]. When delay is
     # present both are emitted (duration 0 if unset) so the offset is fixed;
@@ -2564,7 +2714,13 @@ def send_osc_cue(ip, number, source_ip=None):
 def list_audio_files(ip, source_ip=None, dest_port=None):
     try:
         entries = ftp_list_dir(ip, "/", source_ip=source_ip, dest_port=dest_port)
-        return sorted(e["name"] for e in entries if e["name"].lower().endswith(".wav"))
+        return sorted(
+            e["name"] for e in entries
+            if e["name"].lower().endswith(".wav")
+            # Skip macOS metadata junk: "._foo.wav" AppleDouble files are not
+            # audio even though they carry the extension.
+            and not e["name"].startswith(".")
+        )
     except Exception as exc:
         print(f"[audio] FTP list failed for {ip}: {exc}")
         return []

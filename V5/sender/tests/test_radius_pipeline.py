@@ -79,6 +79,26 @@ class PrimusListenerAudioStatus(unittest.TestCase):
         self.assertEqual(pub["current_track"], "show1.wav")
         self.assertEqual(pub["playback_state"], 1)
 
+    def test_0x8302_state_persists_past_ptr_staleness_window(self):
+        # 0x8302 is sent only on state change, so a long track must not read
+        # as stopped after the 12 s PTR window while the node is alive (its
+        # 1 Hz PRS keeps entry["ts"] fresh — simulated here).
+        lst = self._listener()
+        lst._handle_packet(self._status_packet(1, "long.wav"), "10.0.0.9")
+        lst._now = lambda: 1060.0
+        lst.data["10.0.0.9"]["ts"] = 1059.5
+        pub = lst.get("10.0.0.9")
+        self.assertEqual(pub["playback_state"], 1)
+        self.assertEqual(pub["current_track"], "long.wav")
+
+    def test_legacy_ptr_state_still_expires(self):
+        lst = self._listener()
+        lst._handle_packet(b"PTR" + bytes([1, 5]) + b"a.wav", "10.0.0.10")
+        lst._now = lambda: 1060.0
+        lst.data["10.0.0.10"]["ts"] = 1059.5
+        pub = lst.get("10.0.0.10")
+        self.assertNotIn("playback_state", pub)
+
     def test_ptr_still_ingested_as_fallback(self):
         lst = self._listener()
         name = "clip.wav"

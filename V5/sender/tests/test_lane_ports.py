@@ -78,11 +78,14 @@ class LanePortCapabilityTests(unittest.TestCase):
         ports = resolve_lane_ports(caps, is_radius=True)
         self.assertEqual(ports["port_show"], PORT_SHOW_RADIUS)
 
-    def test_legacy_radius_without_aud_defaults_to_show_radius(self):
-        # Pre-lane Radius firmware (no advertised AUD/SHOW lane) runs
-        # ArtAudio/FTP/management on its own port 6456 (config.h
-        # PORT_SHOW_DEFAULT), off the 6454 discovery/LED port. Verified on real
-        # hardware: routing these to 6454 makes the node go silent.
+    def test_radius_without_aud_defaults_to_audio_lane(self):
+        """No AUD: token means the default audio lane, 6456 — never 6454.
+
+        Every Radius firmware since 4.1 listens for ArtAudioCmd on 6456, and
+        a lane-aware node on defaults advertises no token at all. Routing to
+        the 6454 discovery port silenced real hardware (audio is accepted
+        there only while dual-listen is compiled in).
+        """
         report = "PVRAD1|B:v1|IP:D|F:RIHAS"
         caps = parse_node_capabilities(report, "Radius", "")
         ports = resolve_lane_ports(caps, is_radius=True)

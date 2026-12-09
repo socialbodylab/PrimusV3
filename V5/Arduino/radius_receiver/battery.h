@@ -1,85 +1,54 @@
 /*
- * battery.h — V1 LiPo monitoring and PBT telemetry (UDP 6455)
+ * battery.h — Radius battery monitoring for the PRS status back-channel
  *
- * HUZZAH32 has no VBUS GPIO, so only voltage/percent are reported.
+ * V1 (HUZZAH32): LiPo on A13 / GPIO35 via the stock onboard VBAT/2 divider.
+ * ADC1 pin, so it is safe to read while WiFi is active.
+ *
+ * This file is deliberately independent of the Primus tree
+ * (V5/Arduino/primusV3_receiver/battery.h). The LiPo percent curve, validity
+ * window, and switch-off streak logic are copied from there; the sampling
+ * strategy is NOT: Primus averages 8 reads with delay(2) between them
+ * (~16 ms blocked), which on Radius would starve the VS1053 FIFO (drains in
+ * ~11.6 ms at 44.1k/16/stereo) and cause audible dropouts. Radius takes
+ * exactly ONE analogReadMilliVolts() per second and smooths with a 4:1 EMA.
+ * No delay() calls, no multi-sample loops — keep it that way.
  */
 
-#ifndef BATTERY_H
-#define BATTERY_H
+#ifndef RADIUS_BATTERY_H
+#define RADIUS_BATTERY_H
 
 #include "config.h"
 
-#if BOARD_BATTERY_MONITOR
-
-#include <WiFi.h>
-#include <WiFiUdp.h>
-
-#ifndef BOARD_BATTERY_PIN
-#define BOARD_BATTERY_PIN A13
-#endif
-
-#ifndef BATTERY_REPORT_INTERVAL_MS
-#define BATTERY_REPORT_INTERVAL_MS 5000
-#endif
-
-static const uint8_t BATTERY_MAGIC[3] = { 'P', 'B', 'T' };
-
 enum BatteryPowerMode : uint8_t {
-  BATTERY_MODE_BATTERY = 0,
-  BATTERY_MODE_CHARGING = 1,
-  BATTERY_MODE_PLUGGED = 2,
-  BATTERY_MODE_SWITCH_OFF = 3,
-  BATTERY_MODE_FAULT = 4,
+  BATTERY_MODE_BATTERY     = 0,
+  BATTERY_MODE_CHARGING    = 1,
+  BATTERY_MODE_PLUGGED     = 2,
+  BATTERY_MODE_SWITCH_OFF  = 3,
+  BATTERY_MODE_FAULT       = 4,
   BATTERY_MODE_UNAVAILABLE = 5,
 };
 
-struct BatteryStatus {
-  uint8_t powerMode;
+struct RadiusBatteryStatus {
+  uint8_t  powerMode;
   uint16_t batteryMv;
-  uint8_t batteryPct;
+  uint8_t  batteryPct;  // 255 = not available
 };
 
-static uint16_t batterySmoothedMv = 0;
-static uint8_t batterySwitchOffStreak = 0;
-static unsigned long lastBatteryReportMs = 0;
+static RadiusBatteryStatus radiusBatteryStatus = {
+  BATTERY_MODE_UNAVAILABLE, 0, 255
+};
 
-static uint16_t batteryReadRawMv() {
-  const uint8_t samples = 8;
-  uint16_t readings[samples];
-  uint16_t minVal = 65535;
-  uint16_t maxVal = 0;
-  uint32_t sum = 0;
-  uint8_t used = 0;
+#if RADIUS_BATTERY_MONITOR
 
-  for (uint8_t i = 0; i < samples; i++) {
-    uint16_t halfMv = (uint16_t)analogReadMilliVolts(BOARD_BATTERY_PIN);
-    uint16_t fullMv = (uint16_t)(halfMv * 2U);
-    readings[i] = fullMv;
-    if (fullMv < minVal) minVal = fullMv;
-    if (fullMv > maxVal) maxVal = fullMv;
-    delay(2);
-  }
+#ifndef RADIUS_BATTERY_PIN
+#define RADIUS_BATTERY_PIN A13   // GPIO35, ADC1, stock VBAT/2 divider
+#endif
 
-  for (uint8_t i = 0; i < samples; i++) {
-    if (readings[i] == minVal) {
-      minVal = 65535;
-      continue;
-    }
-    if (readings[i] == maxVal) {
-      maxVal = 0;
-      continue;
-    }
-    sum += readings[i];
-    used++;
-  }
+static uint16_t radiusBatteryEmaMv = 0;
+static uint8_t  radiusBatterySwitchOffStreak = 0;
 
-  if (used == 0) {
-    return readings[0];
-  }
-  return (uint16_t)(sum / used);
-}
-
-static uint8_t batteryPercentFromMv(uint16_t mv) {
+// LiPo percent curve — same shape as Primus battery.h.
+static uint8_t batteryPercentFromLiPoMv(uint16_t mv) {
   if (mv >= 4200) return 100;
   if (mv >= 3700) return (uint8_t)(50 + ((mv - 3700) * 50) / 500);
   if (mv >= 3200) return (uint8_t)(((mv - 3200) * 50) / 500);
@@ -90,87 +59,59 @@ static bool batteryIsValidLiPoMv(uint16_t mv) {
   return mv >= 3200 && mv <= 4200;
 }
 
-static BatteryStatus batteryEvaluate(bool wifiConnected) {
-  BatteryStatus status;
+// Call at 1 Hz from the PRS status tick. One ADC one-shot (tens of µs),
+// nothing blocking.
+static void radiusBatterySample(bool wifiConnectedFlag) {
+  uint16_t rawMv = (uint16_t)(analogReadMilliVolts(RADIUS_BATTERY_PIN) * 2);
+  if (radiusBatteryEmaMv == 0) {
+    radiusBatteryEmaMv = rawMv;
+  } else {
+    radiusBatteryEmaMv = (uint16_t)(((uint32_t)radiusBatteryEmaMv * 4 + rawMv) / 5);
+  }
+
+  RadiusBatteryStatus status;
   status.powerMode = BATTERY_MODE_UNAVAILABLE;
   status.batteryMv = 0;
   status.batteryPct = 255;
 
-  uint16_t rawMv = batteryReadRawMv();
-  if (batterySmoothedMv == 0) {
-    batterySmoothedMv = rawMv;
+  // Switch-off streak: a rail collapse while WiFi still reports connected
+  // means the battery switch was just flipped off (copied from Primus).
+  if (wifiConnectedFlag && radiusBatteryEmaMv < 800) {
+    if (radiusBatterySwitchOffStreak < 255) radiusBatterySwitchOffStreak++;
   } else {
-    batterySmoothedMv = (uint16_t)((batterySmoothedMv * 4 + rawMv) / 5);
+    radiusBatterySwitchOffStreak = 0;
   }
 
-  if (wifiConnected && batterySmoothedMv < 800) {
-    batterySwitchOffStreak++;
-  } else {
-    batterySwitchOffStreak = 0;
-  }
-
-  if (wifiConnected && batterySwitchOffStreak >= 2) {
+  if (wifiConnectedFlag && radiusBatterySwitchOffStreak >= 2) {
     status.powerMode = BATTERY_MODE_SWITCH_OFF;
-    return status;
+    radiusBatteryStatus = status;
+    return;
   }
 
-  if (wifiConnected && !batteryIsValidLiPoMv(batterySmoothedMv)) {
-    if (batterySmoothedMv >= 800 && batterySmoothedMv < 3200) {
+  if (!batteryIsValidLiPoMv(radiusBatteryEmaMv)) {
+    if (wifiConnectedFlag && radiusBatteryEmaMv >= 800 && radiusBatteryEmaMv < 3200) {
       status.powerMode = BATTERY_MODE_FAULT;
-      return status;
     }
-    status.powerMode = BATTERY_MODE_UNAVAILABLE;
-    return status;
-  }
-
-  if (!batteryIsValidLiPoMv(batterySmoothedMv)) {
-    status.powerMode = BATTERY_MODE_UNAVAILABLE;
-    return status;
+    radiusBatteryStatus = status;
+    return;
   }
 
   status.powerMode = BATTERY_MODE_BATTERY;
-  status.batteryMv = batterySmoothedMv;
-  status.batteryPct = batteryPercentFromMv(batterySmoothedMv);
-  return status;
+  status.batteryMv = radiusBatteryEmaMv;
+  status.batteryPct = batteryPercentFromLiPoMv(radiusBatteryEmaMv);
+  radiusBatteryStatus = status;
 }
 
-static void sendBatteryTelemetry(WiFiUDP& udp, IPAddress senderIP, bool senderKnownFlag,
-                                 const BatteryStatus& status) {
-  if (!senderKnownFlag || WiFi.status() != WL_CONNECTED) return;
+#else  // !RADIUS_BATTERY_MONITOR
 
-  uint8_t buf[9];
-  buf[0] = BATTERY_MAGIC[0];
-  buf[1] = BATTERY_MAGIC[1];
-  buf[2] = BATTERY_MAGIC[2];
-  buf[3] = status.powerMode;
-  buf[4] = (status.batteryMv >> 8) & 0xFF;
-  buf[5] = status.batteryMv & 0xFF;
-  buf[6] = status.batteryPct;
-  buf[7] = FIRMWARE_VERSION_L;
-  buf[8] = FIRMWARE_VERSION_H;
-
-  udp.beginPacket(senderIP, FPS_REPORT_PORT);
-  udp.write(buf, sizeof(buf));
-  udp.endPacket();
+static void radiusBatterySample(bool wifiConnectedFlag) {
+  (void)wifiConnectedFlag;
 }
 
-static void batteryTelemetryTick(WiFiUDP& udp, IPAddress senderIP, bool senderKnownFlag,
-                                 bool wifiConnectedFlag) {
-  unsigned long now = millis();
-  if (now - lastBatteryReportMs < BATTERY_REPORT_INTERVAL_MS) {
-    return;
-  }
-  lastBatteryReportMs = now;
+#endif  // RADIUS_BATTERY_MONITOR
 
-  BatteryStatus status = batteryEvaluate(wifiConnectedFlag);
-  sendBatteryTelemetry(udp, senderIP, senderKnownFlag, status);
-
-  Serial.print("Battery mv=");
-  Serial.print(status.batteryMv);
-  Serial.print(" pct=");
-  Serial.println(status.batteryPct == 255 ? 0 : status.batteryPct);
+static bool radiusBatteryIsValid() {
+  return radiusBatteryStatus.batteryPct != 255 && radiusBatteryStatus.batteryMv > 0;
 }
 
-#endif // BOARD_BATTERY_MONITOR
-
-#endif // BATTERY_H
+#endif  // RADIUS_BATTERY_H
