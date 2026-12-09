@@ -50,6 +50,8 @@ from artnet import (
     sync_show_info_to_device,
     sync_device_name_to_receiver,
     send_audio_cmd,
+    ARTNET_PORT,
+    RADIUS_ARTNET_PORT,
     AUDIO_CMD_STOP,
     AUDIO_CMD_PLAY,
     AUDIO_CMD_LOOP,
@@ -795,6 +797,12 @@ def _management_error_result(error):
             "http_status": 502,
         }
     raise TypeError(f"unsupported management error type: {type(error).__name__}")
+
+
+def _device_port(dev):
+    """Art-Net management port for a device — Radius nodes on 6456, Primus on 6454.
+    Lets DeviceManager (product=primus) manage both device families correctly."""
+    return RADIUS_ARTNET_PORT if (dev or {}).get("is_radius") else ARTNET_PORT
 
 
 def _normalize_show_info_value(value):

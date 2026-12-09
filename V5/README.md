@@ -90,9 +90,8 @@ V5/
     tests/               Stdlib unittest suite
   Arduino/
     primusV3_receiver/   Primus LED firmware (profiles v1, v2, v3)
-    upload.sh            Primus compile/upload
+    upload.sh            Compile/upload — all profiles (v1/v2/v3, rv1/rv2)
     radius_receiver/     Radius audio firmware (profiles radius_v1, radius_v2)
-    radius_upload.sh     Radius compile/upload
   tools/osc_cue_sender/  OSC cue test sender
   build_sender_app.py    PyInstaller packaging (--product ... --dmg)
   build_firmware_bundle.py  Firmware GitHub release assets
@@ -128,11 +127,11 @@ On first launch, a packaged RadiusCentral copies legacy
 ```
 
 ```bash
-./V5/Arduino/radius_upload.sh -v1 --compile
+./V5/Arduino/upload.sh -rv1 --compile
 ```
 
 ```bash
-./V5/Arduino/radius_upload.sh -v1 --auto
+./V5/Arduino/upload.sh -rv1 --auto
 ```
 
 Upload commands compile first automatically. Use `--auto` only with exactly

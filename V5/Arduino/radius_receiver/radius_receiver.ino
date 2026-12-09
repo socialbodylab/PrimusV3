@@ -22,11 +22,24 @@
 #include "buttons.h"
 #endif
 #include "audio.h"
+#include "fx.h"           // VS1053 hardware FX (pan/level/bass/treble/EarSpeaker/LFOs)
 #include "battery.h"
 #include "cues.h"
 #include "ftp.h"
 #include "telemetry.h"
+#include "battery.h"       // V1 battery for PRS (self-guards on RADIUS_BATTERY_MONITOR)
+#ifdef MARIUS_ENABLED
 #include "marius.h"
+#else
+// Marius (Puck.js BLE) is a V2-only feature. On V1 (HUZZAH32) stub the API so
+// the shared sketch compiles without pulling in NimBLE — a large flash saving.
+static inline void        mariusLoad() {}
+static inline void        mariusInit() {}
+static inline void        mariusUpdate() {}
+static inline bool        mariusIsConfigured() { return false; }
+static inline bool        mariusIsConnected() { return false; }
+static inline const char* mariusPuckName() { return ""; }
+#endif
 
 #if BOARD_HAS_STATUS_NEOPIXEL
 #include <Adafruit_NeoPixel.h>
@@ -698,7 +711,7 @@ void handleArtLanePorts(uint8_t* data, uint16_t len) {
 
 void sendAudioStatus(uint8_t status, const char* filename) {
   if (!senderKnown || !wifiConnected) return;
-  uint8_t buf[46];
+  uint8_t buf[78];
   memset(buf, 0, sizeof(buf));
   memcpy(buf, ARTNET_MAGIC, 8);
   buf[8]  = ARTNET_OPCODE_AUDIO_STATUS & 0xFF;
@@ -706,10 +719,42 @@ void sendAudioStatus(uint8_t status, const char* filename) {
   buf[10] = 0x00;
   buf[11] = 0x0E;
   buf[12] = status;
-  if (filename && filename[0]) strncpy((char*)&buf[13], filename, 32);
+  if (filename && filename[0]) strncpy((char*)&buf[13], filename, 64);
   udpFps.beginPacket(senderIP, portWatch);
-  udpFps.write(buf, 46);
+  udpFps.write(buf, sizeof(buf));  // full 78 bytes — write(buf,46) truncated names at 33 chars
   udpFps.endPacket();
+}
+
+// ── Pending cue (non-blocking device-side delay) ─────────────────────
+static struct {
+  bool          active;
+  unsigned long fireAt;  // millis() target
+  AudioCue      cue;
+} _pendingCue = { false, 0, {} };
+
+void executeCue(const AudioCue* cue) {
+  uint8_t vol = (cue->volume != CUE_VOLUME_UNSET) ? cue->volume : _audioVolume;
+  switch (cue->cmd) {
+    case AUDIO_CUE_CMD_PLAY:   audioPlay(cue->filename, vol, cue->duration); break;
+    case AUDIO_CUE_CMD_LOOP:   audioLoop(cue->filename, vol, cue->duration); break;
+    case AUDIO_CUE_CMD_STOP:   audioStop();              break;
+    case AUDIO_CUE_CMD_VOLUME: audioSetVolume(vol);      break;
+  }
+  sendAudioStatus(audioIsPlaying() ? 1 : 0, audioCurrentFile());
+  if (infoScreenIndex == 2)
+    displayAudioStatus(audioCurrentFile(), _audioVolume, audioIsPlaying());
+}
+
+void dispatchCue(const AudioCue* cue) {
+  if (cue->delay > 0) {
+    _pendingCue.cue       = *cue;
+    _pendingCue.cue.delay = 0;  // clear so executeCue doesn't re-schedule
+    _pendingCue.fireAt    = millis() + (unsigned long)cue->delay;
+    _pendingCue.active    = true;
+    Serial.printf("[Cue] Scheduled in %dms\n", cue->delay);
+    return;
+  }
+  executeCue(cue);
 }
 
 // Test tone wrapper — records the trigger time so the PRS status packet can
@@ -736,11 +781,16 @@ void handleArtAudioCmd(uint8_t* data, uint16_t len) {
   if (fnLen > 64) fnLen = 64;
   memcpy(filename, data + 14, fnLen);
 
+  // Trailing u16s after the filename null: [duration][delay] (both LE).
   uint16_t duration = 0;
+  uint16_t delay_ms = 0;
   uint16_t nullPos = 14;
   while (nullPos < len && data[nullPos] != 0) nullPos++;
   if (len >= nullPos + 3) {
     duration = (uint16_t)data[nullPos + 1] | ((uint16_t)data[nullPos + 2] << 8);
+  }
+  if (len >= nullPos + 5) {
+    delay_ms = (uint16_t)data[nullPos + 3] | ((uint16_t)data[nullPos + 4] << 8);
   }
 
   Serial.print("[ArtAudio] cmd=");
@@ -769,10 +819,25 @@ void handleArtAudioCmd(uint8_t* data, uint16_t len) {
   }
 
   switch (cmd) {
-    case 1:  audioPlay(filename, volume, duration); break;
-    case 2:  audioLoop(filename, volume, duration); break;
-    case 3:  audioPause(); break;
-    case 4:  audioSetVolume(volume); break;
+    case 1:
+    case 2: {
+      if (delay_ms > 0) {
+        AudioCue cue;
+        cue.cmd      = (cmd == 2) ? AUDIO_CUE_CMD_LOOP : AUDIO_CUE_CMD_PLAY;
+        strncpy(cue.filename, filename, 64); cue.filename[64] = '\0';
+        cue.volume   = volume;
+        cue.duration = duration;
+        cue.delay    = delay_ms;
+        dispatchCue(&cue);
+      } else if (cmd == 1) {
+        audioPlay(filename, volume, duration);
+      } else {
+        audioLoop(filename, volume, duration);
+      }
+      break;
+    }
+    case 3:  audioPause();                            break;
+    case 4:  audioSetVolume(volume);                  break;
     case 5:
       // No audioSetVolume() before the tone — see runAudioTestTone(). Show the
       // TEST TONE screen before the blocking sineTest so the display sequences
@@ -784,15 +849,15 @@ void handleArtAudioCmd(uint8_t* data, uint16_t len) {
     case 6:
     case 7: {
       AudioCue cue;
-      if (cueLookup(volume, &cue)) {
-        if (cmd == 6) audioPlay(cue.filename, _audioVolume, cue.duration);
-        else          audioLoop(cue.filename, _audioVolume, cue.duration);
+      if (cueLookup(volume, &cue)) {   // byte 13 = cue number for cmd 6/7
+        if (cmd == 7) cue.cmd = AUDIO_CUE_CMD_LOOP;
+        dispatchCue(&cue);             // respects the cue's stored delay
       } else {
         Serial.printf("[ArtAudio] Cue %d not found\n", volume);
       }
       break;
     }
-    default: audioStop(); break;
+    default: _pendingCue.active = false; audioStop(); break;
   }
 
   sendAudioStatus(audioIsPlaying() ? 1 : 0, audioCurrentFile());
@@ -807,10 +872,7 @@ void handleArtAudioCmd(uint8_t* data, uint16_t len) {
 void dispatchOscCue(uint8_t cueNum) {
   AudioCue cue;
   if (!cueLookup(cueNum, &cue)) return;
-  audioPlay(cue.filename, _audioVolume, cue.duration);
-  sendAudioStatus(audioIsPlaying() ? 1 : 0, audioCurrentFile());
-  if (infoScreenIndex == 2)
-    displayAudioStatus(audioCurrentFile(), _audioVolume, audioIsPlaying());
+  dispatchCue(&cue);  // honour the cue's stored cmd / volume / delay
 }
 
 void handleOscPacket() {
@@ -1041,6 +1103,15 @@ void handleScreenCycle() {
     case 3:
       displayFtpStatus(ftpIsRunning(), WiFi.localIP(), sdFileCount());
       break;
+#ifdef MARIUS_ENABLED
+    case NUM_INFO_SCREENS: {  // Marius BLE + FX (only reachable when configured)
+      char fxLine[40];
+      fxSummary(fxLine, sizeof(fxLine));
+      uint8_t ds = mariusIsActive() ? (uint8_t)mariusGetState() : MARIUS_DISPLAY_REVERTED;
+      displayMariusStatus(ds, mariusPuckName(), mariusLastEvent(), fxLine);
+      break;
+    }
+#endif
     default:
       break;
   }
@@ -1062,14 +1133,42 @@ void handleD1Press() {
       }
       displayFtpStatus(ftpIsRunning(), WiFi.localIP(), sdFileCount());
       break;
+#ifdef MARIUS_ENABLED
+    case NUM_INFO_SCREENS:  // Marius screen — D1 simulates PRESS
+      mariusSimulateEvent(MARIUS_EVENT_PRESS);
+      break;
+#endif
     default:
       break;
   }
+}
+
+void handleD1Release() {
+#ifdef MARIUS_ENABLED
+  if (infoScreenIndex == NUM_INFO_SCREENS)  // Marius screen — D1 release simulates RELEASE
+    mariusSimulateEvent(MARIUS_EVENT_RELEASE);
+#endif
+}
+
+void handleD2Press() {
+#ifdef MARIUS_ENABLED
+  if (infoScreenIndex == NUM_INFO_SCREENS) {  // Marius screen — D2 turns BLE off for this session
+    if (mariusIsActive()) mariusRevert();
+    char fxLine[40];
+    fxSummary(fxLine, sizeof(fxLine));
+    displayMariusStatus(MARIUS_DISPLAY_REVERTED, mariusPuckName(), mariusLastEvent(), fxLine);
+  }
+#endif
 }
 #endif  // RADIUS_HAS_BUTTONS
 
 void setup() {
   Serial.begin(115200);
+#if defined(CORE_DEBUG_LEVEL) && CORE_DEBUG_LEVEL > 0
+  // Diagnostic builds (upload.sh PRIMUS_DEBUG_LEVEL=...): the S3 uses USB CDC,
+  // and core log_x() output (SD driver warnings etc.) otherwise goes to UART0.
+  Serial.setDebugOutput(true);
+#endif
   delay(500);
 
   Serial.println(FIRMWARE_NAME);
@@ -1101,6 +1200,7 @@ void setup() {
   Serial.print("Setup lane listening on port ");     Serial.println(portSetup);
 
   audioInit();
+  fxInit();      // installs audio.h volume/reset hooks — call right after audioInit()
   cuesLoad();
   ftpInit(SD);
 
@@ -1125,11 +1225,23 @@ void loop() {
 #endif
 
   audioUpdate();
+  // Fire a delayed cue when its scheduled time arrives (non-blocking).
+  if (_pendingCue.active && millis() >= _pendingCue.fireAt) {
+    _pendingCue.active = false;
+    executeCue(&_pendingCue.cue);
+  }
   ftpUpdate();
+  // Reload the cue map after a pushed cues.json upload settles (no reboot).
+  if (ftpCuesReloadDue() && !sdBusy) {
+    cuesLoad();
+    cuesReloadPending = false;
+  }
   mariusUpdate();
   // Refill the VS1053 FIFO right after Marius — BLE housekeeping can take
   // long enough that waiting for the next full loop pass risks a dropout.
   audioUpdate();
+  fxUpdate();        // FX smoothing/LFO/varispeed + deferred SCI writes (200 Hz tick)
+  fxSerialPoll();    // bench console: "fx pan -50", "fx reset", "fx show"
 
   {
     static bool wasAudioActive = false;
@@ -1205,9 +1317,13 @@ void loop() {
   buttonsPoll();
   if (btnScreenCycle) { btnScreenCycle = false; handleScreenCycle(); }
   if (btnD1)          { btnD1 = false; handleD1Press(); }
+  if (btnD1Release)   { btnD1Release = false; handleD1Release(); }
+  if (btnD2)          { btnD2 = false; handleD2Press(); }
 #endif
 
-  telemetryHeartbeat();
+  // Telemetry is event-driven now: 0x8302 ArtAudioStatus fires on every playback
+  // state change (see _notifyTrack in audio.h). The periodic PTR heartbeat poll is
+  // removed; sendTrackTelemetry() is retained as a fallback ability but not polled.
 
   unsigned long now = millis();
   if (now - lastFpsTime >= FPS_INTERVAL) {

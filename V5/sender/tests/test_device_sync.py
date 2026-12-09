@@ -75,7 +75,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
         with server_module._device_sync_lock:
             server_module._device_sync_inflight = None
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     def test_sync_adds_compatible_nodes_without_connecting(self, mock_product, mock_discover):
         mock_product.return_value = "primus"
@@ -106,6 +106,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
             known_ips=["192.168.1.10"],
             timeout=3.5,
             interface="en0",
+            ports=(6454, 6456),  # primus/DeviceManager scans both; radius product → (6456,)
         )
         # add_device_from_node refreshes existing devices itself; a separate
         # refresh pre-pass would repeat every node's work (including the
@@ -126,7 +127,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
         self.assertEqual(added_ips, {"192.168.1.10", "192.168.1.11"})
         self.assertEqual(result["skipped"], [])
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     def test_sync_skips_existing_compatible_nodes(self, mock_product, mock_discover):
         mock_product.return_value = "radius"
@@ -153,7 +154,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
         # Nothing changed, so nothing was written.
         state.save_devices.assert_not_called()
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     def test_sync_never_connects_when_monitor_only(self, mock_product, mock_discover):
         mock_product.return_value = "primus"
@@ -178,7 +179,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
         self.assertEqual(result["connected"], [])
         self.assertEqual(len(result["added"]), 1)
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     def test_sync_still_refreshes_known_incompatible_nodes(self, mock_product, mock_discover):
         # An incompatible reply can still be a device we already track (e.g.
@@ -206,7 +207,7 @@ class SyncNetworkDevicesTests(unittest.TestCase):
             {"ip": "192.168.1.30", "reason": "incompatible"},
         ])
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     def test_overlapping_syncs_coalesce_to_one_discovery(self, mock_product, mock_discover):
         mock_product.return_value = "primus"
@@ -270,7 +271,7 @@ class SyncSingleSaveTests(unittest.TestCase):
         with server_module._device_sync_lock:
             server_module._device_sync_inflight = None
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     @patch("state._save_device_groups")
     @patch("state._save_devices")
@@ -299,7 +300,7 @@ class SyncSingleSaveTests(unittest.TestCase):
         self.assertEqual(len(controller.devices), 2)
         self.assertEqual(save_devices.call_count, 1)
 
-    @patch("server.discover_artnet_nodes")
+    @patch("server.discover_artnet_nodes_multi")
     @patch("server.sender_product")
     @patch("state.get_primus_config")
     @patch("state._save_device_groups")

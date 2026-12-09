@@ -1,0 +1,17 @@
+{
+  "puck_name": "Puck.js d8c8",
+  "accel_on_release": "hold",
+  "actions": {
+    "press_cycle": [
+      { "type": "audio_play", "file": "drone.wav", "volume": 80, "loop": true },
+      { "type": "fx_reset" },
+      { "type": "audio_stop" }
+    ],
+    "accel": [
+      { "type": "fx", "source": "pitch", "param": "level",        "in": [-70, 20],  "out": [15, 100] },
+      { "type": "fx", "source": "roll",  "param": "bass",         "in": [0, 80],    "out": [0, 15] },
+      { "type": "fx", "source": "shake", "param": "autopan_rate", "in": [0.05, 1.2], "out": [0.2, 8] },
+      { "type": "fx", "source": "shake", "param": "autopan_depth","in": [0.05, 0.6], "out": [0, 100] }
+    ]
+  }
+}

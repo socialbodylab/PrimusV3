@@ -57,7 +57,7 @@ in [CHANGES.md](CHANGES.md).
 
 ## Firmware (`V5/Arduino/radius_receiver/`)
 
-Unified **V1 + V2** sketch with board selection via `radius_upload.sh`:
+Unified **V1 + V2** sketch with board selection via the shared `upload.sh` (`-rv1` / `-rv2`):
 
 | Profile | Board | Upload flag |
 |---------|-------|-------------|
@@ -73,8 +73,8 @@ Unified **V1 + V2** sketch with board selection via `radius_upload.sh`:
 **Compile check:**
 
 ```bash
-./V5/Arduino/radius_upload.sh -rv1 --compile
-./V5/Arduino/radius_upload.sh -rv2 --compile
+./V5/Arduino/upload.sh -rv1 --compile
+./V5/Arduino/upload.sh -rv2 --compile
 ```
 
 Primus firmware (`primusV3_receiver/`) is unchanged in behavior aside from the independent 3.13.0 show-info default seeding constants used as the Radius port reference.
@@ -144,4 +144,4 @@ Key new/extended coverage:
 2. Confirm devices group by performer in the Monitor tab (a performer's Primus and Radius cards side by side; devices without a performer under **Unassigned**) without DMX side effects, and that card positions do not move when a device goes offline or its battery drops.
 3. Edit character/performer on a Radius card (or via a performer heading's **Edit identity**) — restart sender; names should restore from `.radius_state.json`. Assigning a performer to an Unassigned card should move it into that performer's group.
 4. RadiusCentral sidebar: same identity fields editable for connected Radius nodes.
-5. DeviceManager Firmware tab: toggle Primus vs Radius, compile/upload with the expected `upload.sh` / `radius_upload.sh` routing.
+5. DeviceManager Firmware tab: toggle Primus vs Radius, compile/upload with the expected `upload.sh` profile routing.

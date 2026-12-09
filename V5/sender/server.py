@@ -32,12 +32,16 @@ import mixer
 import sharing
 from artnet import (
     discover_artnet_nodes,
+    discover_artnet_nodes_multi,
     device_show_port,
     device_setup_port,
     ftp_list_dir,
     ftp_upload,
     is_compatible_node,
     send_audio_cmd,
+    send_osc_cue,
+    ARTNET_PORT,
+    RADIUS_ARTNET_PORT,
     AUDIO_CMD_STOP,
 )
 from network_settings import (
@@ -81,6 +85,15 @@ def _safe_ftp_path(path):
     if ".." in path or "\\" in path:
         return False
     return True
+
+
+def _discovery_ports():
+    """Art-Net discovery ports for the active product. RadiusCentral scans 6456;
+    a primus-product server (PrimusCentral / DeviceManager) scans both 6454 and
+    6456 so DeviceManager's mixed monitoring finds Primus and Radius nodes."""
+    if sender_product() == "radius":
+        return (RADIUS_ARTNET_PORT,)
+    return (ARTNET_PORT, RADIUS_ARTNET_PORT)
 
 
 def _sync_network_devices(device_state, interface=None):
@@ -127,7 +140,7 @@ def _run_device_sync(device_state, interface=None):
     """Discover nodes, add compatible new devices, refresh known ones."""
     product = sender_product()
     known_ips = device_state.discovery_targets()
-    nodes = discover_artnet_nodes(known_ips=known_ips, timeout=3.5, interface=interface)
+    nodes = discover_artnet_nodes_multi(known_ips=known_ips, timeout=3.5, interface=interface, ports=_discovery_ports())
 
     # add_device_from_node already refreshes an existing device (including a
     # management config round trip for capable nodes), so compatible nodes go
@@ -858,7 +871,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond(400, "application/json", b'{"error":"invalid device index"}')
                 return
             interface = self._sync_artnet_source()
-            nodes = discover_artnet_nodes(known_ips=[ip], timeout=1.0, interface=interface)
+            nodes = discover_artnet_nodes_multi(known_ips=[ip], timeout=1.0, interface=interface, ports=_discovery_ports())
             node = next((n for n in nodes if n["ip"] == ip), None)
             if node:
                 self._device_state().add_device_from_node(node)
@@ -882,7 +895,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             known_ips = self._device_state().discovery_targets()
             interface = self._sync_artnet_source()
-            nodes = discover_artnet_nodes(known_ips=known_ips, timeout=3.5, interface=interface)
+            nodes = discover_artnet_nodes_multi(known_ips=known_ips, timeout=3.5, interface=interface, ports=_discovery_ports())
             if nodes:
                 self._device_state().refresh_devices_from_nodes(nodes)
             online_ips = {node.get("ip") for node in nodes if node.get("ip")}
@@ -900,7 +913,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/discover":
             known_ips = self._device_state().discovery_targets()
             interface = self._sync_artnet_source()
-            nodes = discover_artnet_nodes(known_ips=known_ips, timeout=3.5, interface=interface)
+            nodes = discover_artnet_nodes_multi(known_ips=known_ips, timeout=3.5, interface=interface, ports=_discovery_ports())
             self._device_state().refresh_devices_from_nodes(nodes)
             self._json_response(nodes)
 
@@ -925,7 +938,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # Try unicast discovery first to get node info
             interface = self._sync_artnet_source()
-            nodes = discover_artnet_nodes(known_ips=[ip], timeout=3.5, interface=interface)
+            nodes = discover_artnet_nodes_multi(known_ips=[ip], timeout=3.5, interface=interface, ports=_discovery_ports())
             node = next((n for n in nodes if n["ip"] == ip), None)
             if node:
                 result = self._device_state().add_device_from_node(node)
@@ -1585,6 +1598,78 @@ class Handler(BaseHTTPRequestHandler):
                     self._ok()
                 except Exception as exc:
                     self._json_error(500, str(exc))
+            return
+        elif path == "/api/audio/osc_cue":
+            number = data.get("number")
+            try:
+                number = int(number)
+            except (TypeError, ValueError):
+                number = 0
+            if not (1 <= number <= 255):
+                self._json_error(400, "cue number must be 1-255")
+                return
+            devices = self._device_state().devices
+            if data.get("device") == "all":
+                targets = [(i, d) for i, d in enumerate(devices) if d.get("is_radius")]
+            else:
+                di = data.get("device", -1)
+                if not (isinstance(di, int) and 0 <= di < len(devices)
+                        and devices[di].get("is_radius")):
+                    self._json_error(400, "invalid device index")
+                    return
+                targets = [(di, devices[di])]
+            source_ip = self._device_state().artnet_source_ip
+            results = {}
+            for _, dev in targets:
+                ip = dev.get("ip")
+                try:
+                    send_osc_cue(ip, number, source_ip=source_ip)
+                    results[ip] = {"status": "sent"}
+                except Exception as exc:
+                    results[ip] = {"status": "error", "reason": str(exc)}
+            self._json_response({"results": results})
+            return
+        elif path == "/api/audio_cues/preview_cue_maps":
+            with self.audio_cues_lock:
+                cues = list(self.audio_cues_data.get("cues", []))
+            devices = []
+            for dev in self._device_state().devices:
+                if not dev.get("is_radius"):
+                    continue
+                ip = dev.get("ip")
+                cue_map = _audio_cues_mod.derive_device_cue_map(cues, ip)
+                devices.append({
+                    "ip":        ip,
+                    "name":      dev.get("name", ip),
+                    "connected": bool(dev.get("connected")),
+                    "cue_count": len(cue_map),
+                    "cues":      cue_map,
+                })
+            self._json_response({"devices": devices})
+            return
+        elif path == "/api/audio_cues/push_cue_maps":
+            with self.audio_cues_lock:
+                cues = list(self.audio_cues_data.get("cues", []))
+            state = self._device_state()
+            targets = [
+                (di, dev) for di, dev in enumerate(state.devices)
+                if dev.get("is_radius") and dev.get("connected")
+            ]
+            if not targets:
+                self._json_response({"results": {}, "message": "no connected audio devices"})
+                return
+            results = {}
+            for di, dev in targets:
+                ip = dev.get("ip")
+                name = dev.get("name", ip)
+                cue_map = _audio_cues_mod.derive_device_cue_map(cues, ip)
+                try:
+                    raw = json.dumps(cue_map, indent=2).encode()
+                    state.ftp_upload(di, "/cues.json", raw)
+                    results[ip] = {"status": "ok", "cue_count": len(cue_map), "name": name}
+                except Exception as exc:
+                    results[ip] = {"status": "error", "error": str(exc), "name": name}
+            self._json_response({"results": results})
             return
         elif path == "/api/audio/cue_map":
             di = data.get("device", -1)

@@ -15,6 +15,7 @@
 extern bool sdBusy;
 
 char     _audioCurrentFile[65] = {0};
+uint32_t _audioSampleRate       = 0;
 uint8_t  _audioVolume           = 80;
 bool     _audioLooping          = false;
 bool     _audioSdReady          = false;
@@ -36,34 +37,69 @@ bool audioIsPlaying() {
   return _musicMaker.playingMusic || _audioPaused;
 }
 
+// 0x8302 ArtAudioStatus is the primary, event-driven track telemetry.
+// PTR (sendTrackTelemetry) is retained in telemetry.h but not the active path.
 static void _notifyTrack(uint8_t state) {
   _audioPlaybackState = state;
-  if (TRACK_TELEMETRY_ENABLED) {
-    const char* name = (state == TRACK_STATE_STOPPED) ? "" : _audioCurrentFile;
-    sendTrackTelemetry(state, name);
-  }
+  const char* name = (state == TRACK_STATE_STOPPED) ? "" : _audioCurrentFile;
+  sendAudioStatus(state, name);
+}
+
+// SCI_VOL attenuation of 0xFE per channel (setVolume(254, 254) and above)
+// is the VS1053's ANALOG POWERDOWN command, not just "very quiet" — once
+// the analog stage is down, output can stay dead until a full reset.
+// Never write 254: clamp all attenuation to 250 (-125 dB, inaudible,
+// analog stage stays alive).
+#define VS1053_MAX_SAFE_ATTENUATION 250
+
+// Hardware effects (fx.h) hook: called whenever the final L/R attenuation is
+// written, so pan can be applied on top of the master volume. Default: none.
+static void (*_audioVolumeHook)(uint8_t vs1053vol) = nullptr;
+
+static void _writeChipVolume(uint8_t vs1053vol) {
+  if (vs1053vol > VS1053_MAX_SAFE_ATTENUATION) vs1053vol = VS1053_MAX_SAFE_ATTENUATION;
+  if (_audioVolumeHook) { _audioVolumeHook(vs1053vol); return; }
+  _musicMaker.setVolume(vs1053vol, vs1053vol);
 }
 
 static void _applyVolume(uint8_t volume) {
   if (volume == _lastAppliedVolume) return;
   _lastAppliedVolume = volume;
   _audioVolume = volume;
-  uint8_t vs1053vol = (uint8_t)((100 - volume) * 254 / 100);
-  _musicMaker.setVolume(vs1053vol, vs1053vol);
+  _writeChipVolume((uint8_t)((100 - volume) * 254 / 100));
 }
+
+// The only allowed way to mute the chip directly. Invalidates the
+// _lastAppliedVolume cache so the next _applyVolume() always writes —
+// a bare mute leaves the cache claiming the old volume and
+// _applyVolume() then skips the unmute (silent playback bug).
+static void _muteChip() {
+  _musicMaker.setVolume(VS1053_MAX_SAFE_ATTENUATION, VS1053_MAX_SAFE_ATTENUATION);
+  _lastAppliedVolume = 255;
+}
+
+// Any reset clears SCI_BASS / SCI_MODE extras — fx.h re-applies its state.
+static void (*_audioResetHook)() = nullptr;
+// Every track start and loop restart re-sends the WAV header, and the chip
+// reloads the header sample rate — fx.h re-applies varispeed immediately.
+static void (*_audioTrackStartHook)() = nullptr;
 
 static void _cancelPlayback() {
   // Aborting a WAV mid-stream leaves the decoder holding stale stream
   // state (stopPlaying only sets SM_CANCEL and walks away) — the next
-  // track then decodes at the wrong rate and plays audibly slow. A soft
-  // reset clears the decoder; ~100 ms, and only ever runs on an explicit
-  // track switch or stop, never in the streaming path. Natural track end
-  // consumes the stream fully and needs none of this.
+  // track then decodes at the wrong rate and plays audibly slow (4.20).
+  // Clear it with the library's full reset(), never a bare softReset():
+  // a soft reset drops SCI_CLOCKF to 1.0x, at which the chip decodes
+  // silently, and a manual CLOCKF write straight after can be dropped
+  // while DREQ is low. reset() = softReset + settle + CLOCKF restore
+  // (~300 ms, only on an explicit track switch or stop, never in the
+  // streaming path). It sets chip volume to 40/40 — mute and invalidate.
   _musicMaker.stopPlaying();
   delay(5);
-  _musicMaker.softReset();
-  _musicMaker.setVolume(254, 254);  // reset leaves the volume register loud
-  _lastAppliedVolume = 255;         // force reapply on the next play
+  _musicMaker.reset();
+  _lastAppliedVolume = 255;
+  _muteChip();
+  if (_audioResetHook) _audioResetHook();
 }
 
 void audioInit() {
@@ -74,7 +110,7 @@ void audioInit() {
     return;
   }
 
-  _musicMaker.setVolume(254, 254);
+  _muteChip();  // start muted — unmuted when playback begins
   // No interrupt on ESP32 — SPI uses semaphores, can't be called from ISR.
   // feedBuffer() is called from audioUpdate() in the main loop instead.
   _audioHwReady = true;
@@ -97,6 +133,7 @@ bool audioPlay(const char* filename, uint8_t volume, uint16_t duration = 0) {
   char trackPath[66];
   snprintf(trackPath, sizeof(trackPath), "%s%s", filename[0] == '/' ? "" : "/", filename);
 
+  uint32_t incomingSampleRate = 0;
   {
     File f = SD.open(trackPath);
     if (!f) {
@@ -104,20 +141,39 @@ bool audioPlay(const char* filename, uint8_t volume, uint16_t duration = 0) {
       Serial.println(trackPath);
       return false;
     }
-    uint8_t magic[12] = {0};
-    f.read(magic, 12);
+    uint8_t header[28] = {0};
+    f.read(header, 28);
     f.close();
-    if (memcmp(magic, "RIFF", 4) != 0 || memcmp(magic + 8, "WAVE", 4) != 0) {
+    if (memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0) {
       Serial.print("[Audio] ERROR: not a WAV file: ");
       Serial.println(trackPath);
       return false;
     }
+    if (memcmp(header + 12, "fmt ", 4) == 0) {
+      memcpy(&incomingSampleRate, header + 24, 4);
+    }
   }
 
+  bool decoderReset = false;
   if (_musicMaker.playingMusic || _audioPaused) {
     _cancelPlayback();
+    decoderReset = true;
   }
   _audioPaused = false;
+
+  // VS1053 holds internal sample-rate state across tracks. After a natural
+  // track end (no cancel above) a rate change still needs a full reset().
+  // Never a bare softReset() here: reset() also restores SCI_CLOCKF with the
+  // settle delays this hardware needs. It sets chip volume to 40/40, so
+  // invalidate the cache to force _applyVolume() below to rewrite SCI_VOL.
+  if (!decoderReset && incomingSampleRate != 0 && incomingSampleRate != _audioSampleRate) {
+    Serial.printf("[Audio] Sample rate change %lu→%lu Hz — reset\n",
+                  (unsigned long)_audioSampleRate, (unsigned long)incomingSampleRate);
+    _musicMaker.reset();
+    _lastAppliedVolume = 255;
+    if (_audioResetHook) _audioResetHook();
+  }
+  _audioSampleRate = incomingSampleRate;
 
   strncpy(_audioCurrentFile, filename, 64);
   _audioCurrentFile[64] = '\0';
@@ -138,6 +194,7 @@ bool audioPlay(const char* filename, uint8_t volume, uint16_t duration = 0) {
   } else {
     Serial.print("[Audio] Playing: ");
     Serial.println(filename);
+    if (_audioTrackStartHook) _audioTrackStartHook();
     _notifyTrack(TRACK_STATE_PLAYING);
   }
   return ok;
@@ -146,13 +203,13 @@ bool audioPlay(const char* filename, uint8_t volume, uint16_t duration = 0) {
 void audioStop() {
   if (_musicMaker.playingMusic || _audioPaused) _cancelPlayback();
   _audioPaused = false;
-  _musicMaker.setVolume(254, 254);
+  _muteChip();
   _audioCurrentFile[0] = '\0';
   _audioLooping = false;
   _audioDuration = 0;
   _audioStartMillis = 0;
+  _audioSampleRate = 0;
   sdBusy = false;
-  _lastAppliedVolume = 255;
   _notifyTrack(TRACK_STATE_STOPPED);
   Serial.println("[Audio] Stopped");
 }
@@ -161,11 +218,7 @@ void audioPause() {
   if (!_musicMaker.playingMusic) return;  // nothing playing (or already paused)
   _musicMaker.pausePlaying(true);
   _audioPaused = true;
-  _musicMaker.setVolume(254, 254);
-  // The hardware is now muted behind _applyVolume's back — invalidate its
-  // cache or the next play at an unchanged volume skips the volume write
-  // and plays silently.
-  _lastAppliedVolume = 255;
+  _muteChip();  // invalidates the volume cache (see _muteChip)
   _notifyTrack(TRACK_STATE_PAUSED);
   Serial.println("[Audio] Paused");
 }
@@ -185,18 +238,21 @@ void audioTestTone() {
   sdBusy = false;
   Serial.println("[Audio] Test tone: 1kHz, 500ms");
   _musicMaker.sineTest(0x44, 500);
-  // Do NOT call setVolume() here. sineTest() calls reset() internally which
-  // can leave DREQ low briefly; sciWrite() does not check DREQ, so any SCI
+  // No volume or SCI write here: sineTest() calls reset() internally which
+  // can leave DREQ low briefly; the library SCI write does not check DREQ, so any SCI
   // write immediately after sineTest() may be dropped and corrupt VS1053 state.
-  // But reset() DID change the hardware volume — invalidate _applyVolume's
-  // cache so the next play re-applies the requested volume.
+  // But reset() DID change the hardware volume — invalidate the volume
+  // cache so the next play re-applies the requested volume. The reset hook
+  // only flags fx.h to re-apply its registers later; it writes nothing now.
   _lastAppliedVolume = 255;
+  _audioSampleRate = 0;  // sineTest's reset() cleared decoder state
+  if (_audioResetHook) _audioResetHook();
   Serial.println("[Audio] Test tone complete");
 }
 
 void audioLoop(const char* filename, uint8_t volume, uint16_t duration = 0) {
   audioPlay(filename, volume, duration);
-  _audioLooping = true;
+  _audioLooping = true;  // must be set after audioPlay() — audioPlay() resets it to false
 }
 
 void audioUpdate() {
@@ -219,14 +275,11 @@ void audioUpdate() {
       snprintf(trackPath, sizeof(trackPath), "%s%s",
                _audioCurrentFile[0] == '/' ? "" : "/", _audioCurrentFile);
       if (_musicMaker.startPlayingFile(trackPath)) {
+        if (_audioTrackStartHook) _audioTrackStartHook();
         _notifyTrack(TRACK_STATE_PLAYING);
       }
     } else if (_audioCurrentFile[0] != '\0') {
-      _musicMaker.setVolume(254, 254);
-      // Natural track end mutes the codec directly (hiss-kill) —
-      // invalidate _applyVolume's cache so the next play re-applies the
-      // real volume instead of matching the cached value and staying muted.
-      _lastAppliedVolume = 255;
+      _muteChip();  // natural track end: hiss-kill, cache invalidated
       _audioCurrentFile[0] = '\0';
       _audioDuration = 0;
       sdBusy = false;

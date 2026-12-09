@@ -175,7 +175,7 @@ silent wrong decision is indistinguishable from a failed launch.
 | Family | Profiles | Sketch | Upload script | Capability tag |
 |---|---|---|---|---|
 | Primus | `v1`, `v2`, `v3` | `Arduino/primusV3_receiver/` | `Arduino/upload.sh` | `PV3CAP1\|…` |
-| Radius | `radius_v1`, `radius_v2` | `Arduino/radius_receiver/` | `Arduino/radius_upload.sh` | `PVRAD1\|…` |
+| Radius | `radius_v1`, `radius_v2` | `Arduino/radius_receiver/` | `Arduino/upload.sh` (`-rv1`/`-rv2`) | `PVRAD1\|…` |
 
 Firmware upload jobs (`firmware.py`, `/api/firmware/*`) are product-scoped per
 app; DeviceManager passes `scope=mixed` to see all five profiles in one panel.

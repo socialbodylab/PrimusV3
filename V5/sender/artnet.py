@@ -49,6 +49,12 @@ from primus_protocol import (
 # ======================================================================
 
 ARTNET_HEADER = b"Art-Net\x00"
+# Art-Net opcode registry — authoritative allocation. Vendor opcodes live in
+# 0x8000+ (0x81xx config, 0x82xx identity, 0x83xx Radius audio). These MUST stay
+# pairwise-unique and in sync with each firmware config.h. The 0x83xx audio block
+# came from radius-central; do not let a merge drop or renumber it back into
+# 0x82xx (the historical collision that forced the remap). Enforced by
+# tests/test_artnet_opcodes.py; full table in V5/FIRMWARE_DEVELOPMENT.md.
 ARTNET_OPCODE_DMX = 0x5000
 ARTNET_OPCODE_POLL = 0x2000
 ARTNET_OPCODE_POLLREPLY = 0x2100
@@ -60,6 +66,7 @@ ARTNET_OPCODE_IP_CONFIG = 0x8200
 ARTNET_OPCODE_SHOW_INFO = 0x8210
 ARTNET_OPCODE_AUDIO_CMD = 0x8300
 ARTNET_OPCODE_FTP_CMD = 0x8301
+ARTNET_OPCODE_AUDIO_STATUS = 0x8302
 ARTNET_OPCODE_LANE_PORTS = 0x8220
 ARTNET_VERSION = 14
 # UDP lane defaults — docs/systems/PORT_ORGANIZATION.md
@@ -69,6 +76,8 @@ PORT_SETUP = 6457
 PORT_WATCH = 6455
 PORT_DISCOVERY = 6454  # ArtPoll bootstrap (always)
 ARTNET_PORT = PORT_SHOW_PRIMUS  # alias: discovery / Primus show default
+RADIUS_ARTNET_PORT = PORT_SHOW_RADIUS  # Radius audio Show lane (compat alias for importers)
+RADIUS_OSC_PORT = 53001    # firmware OSC_PORT — device /cue/N listener (cue-map test-fire)
 _artnet_query_lock = threading.RLock()
 NODE_CAPS_PREFIX = "PV3CAP1"
 NODE_CAPS_PREFIX_RADIUS = "PVRAD1"
@@ -151,6 +160,11 @@ _AUDIO_CMD_NAMES = {
 FTP_PORT = 21
 FTP_USER = "radius"
 FTP_PASSWORD = "radius"
+# Seconds to wait after ArtFtpCmd start before dialing in, and how many times
+# to re-issue start when the device's FTP server is not listening yet.
+FTP_START_SETTLE = 0.5
+FTP_CONNECT_TIMEOUT = 5.0
+FTP_CONNECT_ATTEMPTS = 3
 
 
 # ======================================================================
@@ -621,7 +635,11 @@ class PrimusTelemetryListener:
         if self._fresh(entry, "_prs_ts", now):
             public.update(entry.get("_prs_public", {}))
 
-        if self._fresh(entry, "_ptr_ts", now):
+        # 0x8302 ArtAudioStatus is event-driven (sent only on state change),
+        # so its state persists until the next change rather than expiring
+        # like the 1 Hz PTR heartbeat. A dead node still goes stale as a
+        # whole via entry["ts"], which the 1 Hz PRS packet keeps fresh.
+        if entry.get("_ptr_event") or self._fresh(entry, "_ptr_ts", now):
             public["playback_state"] = entry.get("_ptr_state", 0)
             public["current_track"] = entry.get("_ptr_track", "")
 
@@ -801,9 +819,10 @@ class PrimusTelemetryListener:
             entry["_pfp_pkt_rate"] = parsed["pkt_rate"]
             self._touch_entry(entry, "_pfp_ts", timestamp)
 
-    def _record_ptr(self, ip, playback_state, current_track, timestamp):
+    def _record_ptr(self, ip, playback_state, current_track, timestamp, event_driven=False):
         with self.lock:
             entry = self.data.setdefault(ip, {})
+            entry["_ptr_event"] = bool(event_driven)
             entry["_ptr_state"] = playback_state
             entry["_ptr_track"] = current_track
             self._touch_entry(entry, "_ptr_ts", timestamp)
@@ -830,6 +849,14 @@ class PrimusTelemetryListener:
                 self._record_malformed_packet(ip)
                 return
             self._record_pbt(ip, parsed, timestamp)
+            return
+        status = parse_audio_status_packet(raw)
+        if status is not None:
+            # 0x8302 ArtAudioStatus from Radius — event-driven now-playing for
+            # DeviceManager (the firmware PTR heartbeat was removed). Same
+            # playback_state/current_track shape as PTR, so reuse that path.
+            self._record_ptr(ip, status["playback_state"], status["current_track"],
+                             timestamp, event_driven=True)
             return
         if len(raw) >= 3 and raw[:3] == TRACK_MAGIC:
             if len(raw) < 5:
@@ -925,8 +952,36 @@ class FpsListener(PrimusTelemetryListener):
     """Backward-compatible alias for Primus telemetry listener."""
 
 
+def parse_audio_status_packet(raw):
+    """Parse an ArtAudioStatus (0x8302) packet. Returns dict or None.
+
+    Layout: Art-Net header (8) + opcode LE (2) + protocol version (2) +
+    status byte (1) + null-terminated ASCII filename (up to 64 bytes).
+    """
+    if len(raw) < 13 or raw[:8] != ARTNET_HEADER:
+        return None
+    opcode = struct.unpack("<H", raw[8:10])[0]
+    if opcode != ARTNET_OPCODE_AUDIO_STATUS:
+        return None
+    name = raw[13:77].split(b'\x00')[0].decode("ascii", errors="replace")
+    return {"playback_state": raw[12], "current_track": name}
+
+
+def parse_track_packet(raw):
+    """Parse a legacy PTR track telemetry packet (fallback). Returns dict or None."""
+    if len(raw) < 5 or raw[:3] != TRACK_MAGIC:
+        return None
+    name_len = raw[4]
+    name = raw[5:5 + name_len].decode("utf-8", errors="replace") if name_len else ""
+    return {"playback_state": raw[3], "current_track": name}
+
+
 class RadiusTelemetryListener:
-    """Listens on UDP 6455 for PTR track-name telemetry from Radius nodes."""
+    """Listens on UDP 6455 for Radius telemetry: 0x8302 ArtAudioStatus (primary,
+    event-driven), legacy PTR track telemetry (fallback), PBT battery, and PFP
+    packet rate. Merges keys so a status update never wipes battery/FPS. No
+    staleness window — playback state is event-driven and persists until the
+    next state-change packet (the periodic PTR heartbeat was removed)."""
 
     def __init__(self, listen_port=None):
         self.lock = threading.Lock()
@@ -958,16 +1013,27 @@ class RadiusTelemetryListener:
                 if self.running:
                     time.sleep(0.5)
                 continue
-            if len(raw) >= 5 and raw[:3] == TRACK_MAGIC:
-                state = raw[3]
-                name_len = raw[4]
-                name = raw[5:5 + name_len].decode("utf-8", errors="replace") if name_len else ""
+            status = parse_audio_status_packet(raw) or parse_track_packet(raw)
+            if status is not None:
                 with self.lock:
-                    self.data[addr[0]] = {
-                        "playback_state": state,
-                        "current_track": name,
-                        "ts": time.monotonic(),
-                    }
+                    entry = self.data.setdefault(addr[0], {})
+                    entry.update(status)
+                    entry["ts"] = time.monotonic()
+                state = status["playback_state"]
+                name = status["current_track"]
+                state_str = "playing" if state == 1 else ("paused" if state == 2 else "stopped")
+                file_str = f" \"{name}\"" if name else ""
+                netlog.log("IN", "audio_status", f"AudioStatus {state_str}{file_str} ← {addr[0]}")
+                continue
+            if len(raw) >= 13 and raw[:8] == ARTNET_HEADER:
+                continue  # other Art-Net traffic on the telemetry port — ignore
+            if len(raw) >= 9 and raw[:3] == BATTERY_MAGIC:
+                parsed = parse_pbt_packet(raw)
+                if parsed:
+                    with self.lock:
+                        entry = self.data.setdefault(addr[0], {})
+                        entry.update(parsed)
+                        entry["ts"] = time.monotonic()
                 continue
             if len(raw) >= 7 and raw[:3] == FPS_MAGIC:
                 fps = (raw[3] << 8) | raw[4]
@@ -988,7 +1054,7 @@ class RadiusTelemetryListener:
     def get(self, ip):
         with self.lock:
             entry = self.data.get(ip)
-            if entry and (time.monotonic() - entry.get("ts", 0)) < 5.0:
+            if entry:
                 return dict(entry)
         return None
 
@@ -1044,9 +1110,9 @@ def _get_all_broadcast_addresses():
     return addrs
 
 
-def _discovery_bind_addr(interface=None):
+def _discovery_bind_addr(interface=None, port=ARTNET_PORT):
     source_ip = (interface or {}).get("source_ip") or (interface or {}).get("ipv4")
-    return (source_ip or "", ARTNET_PORT)
+    return (source_ip or "", port)
 
 
 def _discovery_destinations(known_ips=None, interface=None):
@@ -1070,16 +1136,32 @@ def _discovery_destinations(known_ips=None, interface=None):
     return destinations
 
 
-def discover_artnet_nodes(known_ips=None, timeout=3.5, interface=None):
+def discover_artnet_nodes(known_ips=None, timeout=3.5, interface=None, port=ARTNET_PORT):
     with _artnet_query_lock:
         return _discover_artnet_nodes_unlocked(
             known_ips=known_ips,
             timeout=timeout,
             interface=interface,
+            port=port,
         )
 
 
-def _discover_artnet_nodes_unlocked(known_ips=None, timeout=3.5, interface=None):
+def discover_artnet_nodes_multi(known_ips=None, timeout=3.5, interface=None, ports=(ARTNET_PORT,)):
+    """Discover on several Art-Net ports (e.g. 6454 Primus + 6456 Radius) and
+    merge by IP — used for DeviceManager mixed monitoring. A node replies only on
+    the port it was polled on, so there is no overlap; the per-port timeout is
+    split so total latency matches a single-port scan."""
+    ports = list(dict.fromkeys(ports)) or [ARTNET_PORT]
+    per_port = max(0.8, timeout / len(ports))
+    merged = {}
+    for p in ports:
+        for node in discover_artnet_nodes(known_ips=known_ips, timeout=per_port,
+                                          interface=interface, port=p):
+            merged[node["ip"]] = node
+    return list(merged.values())
+
+
+def _discover_artnet_nodes_unlocked(known_ips=None, timeout=3.5, interface=None, port=ARTNET_PORT):
     """Send ArtPoll and collect ArtPollReply responses.
 
     known_ips: list of IP strings to unicast to in addition to broadcast.
@@ -1091,9 +1173,9 @@ def _discover_artnet_nodes_unlocked(known_ips=None, timeout=3.5, interface=None)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.settimeout(0.25)
         try:
-            sock.bind(_discovery_bind_addr(interface))
+            sock.bind(_discovery_bind_addr(interface, port))
         except OSError:
-            sock.bind(("", ARTNET_PORT))
+            sock.bind(("", port))
 
         poll = bytearray()
         poll += ARTNET_HEADER
@@ -1104,7 +1186,7 @@ def _discover_artnet_nodes_unlocked(known_ips=None, timeout=3.5, interface=None)
         destinations = _discovery_destinations(known_ips, interface)
         for dest in destinations:
             try:
-                sock.sendto(bytes(poll), (dest, ARTNET_PORT))
+                sock.sendto(bytes(poll), (dest, port))
             except OSError:
                 pass
 
@@ -1503,16 +1585,19 @@ def resolve_lane_ports(capabilities=None, is_radius=False):
     missing token means "default" for lane-aware nodes (F: contains L) and
     "pre-lane-split firmware" otherwise:
     Missing MGMT + lane-aware → Setup 6457. Missing MGMT + legacy → Setup = Show.
-    Missing AUD on Radius → Show 6456: every Radius firmware since 4.1 listens
-    for ArtAudioCmd there, and a lane-aware node on defaults advertises no
-    token at all. Routing to the 6454 discovery port instead silenced real
-    hardware (nodes only accept audio there while dual-listen is compiled in).
+    Missing AUD on Radius → Show defaults to 6456 (PORT_SHOW_RADIUS). Pre-lane
+    Radius firmware runs ArtAudio/FTP/management on its own 6456 port (config.h
+    PORT_SHOW_DEFAULT), off the 6454 discovery/LED port — routing them to 6454
+    makes the node go silent (verified on real hardware).
     """
     caps = capabilities or {}
     if is_radius:
         show = caps.get("port_show")
         if show is None:
-            show = PORT_SHOW_RADIUS  # Radius ArtAudio default lane
+            # Pre-lane Radius firmware runs ArtAudio/FTP/management on its own
+            # port 6456 (config.h PORT_SHOW_DEFAULT), off the 6454 discovery/LED
+            # port. A node that advertises no SHOW/AUD lane is on that default.
+            show = PORT_SHOW_RADIUS
         setup = caps.get("port_setup")
         if setup is None:
             setup = show
@@ -1917,6 +2002,11 @@ def send_show_info(ip, character_name="", performer_name="", source_ip=None, des
         performer_name=performer_name,
     )
     _send_udp_packet(ip, pkt, source_ip=source_ip, dest_port=dest_port)
+    netlog.log(
+        "OUT", "show_info",
+        f"ArtShowInfo write → {ip}: "
+        f"char={character_name!r} perf={performer_name!r}",
+    )
 
 
 def _normalize_show_info_compare(value):
@@ -1939,19 +2029,32 @@ def sync_show_info_to_device(
         source_ip=source_ip,
         dest_port=dest_port,
     )
-    result = query_show_info(ip, timeout=timeout, source_ip=source_ip)
+    result = query_show_info(ip, timeout=timeout, source_ip=source_ip, port=dest_port)
     if not result:
-        return False, "receiver did not respond to show info read"
+        reason = "receiver did not respond to show info read"
+        netlog.log("IN", "show_info", f"ArtShowInfo NOT confirmed ← {ip}: {reason}")
+        return False, reason
     expected_char = _normalize_show_info_compare(character_name)
     expected_perf = _normalize_show_info_compare(performer_name)
     actual_char = _normalize_show_info_compare(result.get("character_name"))
     actual_perf = _normalize_show_info_compare(result.get("performer_name"))
     if actual_char != expected_char or actual_perf != expected_perf:
-        return False, "receiver did not confirm show info save"
+        reason = "receiver did not confirm show info save"
+        netlog.log(
+            "IN", "show_info",
+            f"ArtShowInfo NOT confirmed ← {ip}: {reason} "
+            f"(got char={actual_char!r} perf={actual_perf!r})",
+        )
+        return False, reason
+    netlog.log(
+        "IN", "show_info",
+        f"ArtShowInfo confirmed ← {ip}: "
+        f"char={actual_char!r} perf={actual_perf!r}",
+    )
     return True, ""
 
 
-def _bind_artnet_query_socket(source_ip=None):
+def _bind_artnet_query_socket(source_ip=None, port=ARTNET_PORT):
     """Bind a UDP socket for Art-Net request/response pairs.
 
     Receivers reply to UDP 6454 (controller port), not the ephemeral source port.
@@ -1960,8 +2063,8 @@ def _bind_artnet_query_socket(source_ip=None):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     bind_addrs = []
     if source_ip:
-        bind_addrs.append((source_ip, ARTNET_PORT))
-    bind_addrs.append(("", ARTNET_PORT))
+        bind_addrs.append((source_ip, port))
+    bind_addrs.append(("", port))
     for addr in bind_addrs:
         try:
             sock.bind(addr)
@@ -2437,15 +2540,15 @@ def set_primus_lane_ports(
     )
 
 
-def query_node_short_name(ip, timeout=0.5, source_ip=None):
+def query_node_short_name(ip, timeout=0.5, source_ip=None, port=ARTNET_PORT):
     with _artnet_query_lock:
         return _query_node_short_name_unlocked(
-            ip, timeout=timeout, source_ip=source_ip)
+            ip, timeout=timeout, source_ip=source_ip, port=port)
 
 
-def _query_node_short_name_unlocked(ip, timeout=0.5, source_ip=None):
+def _query_node_short_name_unlocked(ip, timeout=0.5, source_ip=None, port=ARTNET_PORT):
     """Read the short name advertised by a single receiver."""
-    sock = _bind_artnet_query_socket(source_ip=source_ip)
+    sock = _bind_artnet_query_socket(source_ip=source_ip, port=port)
     recv_timeout = min(0.25, max(0.05, timeout))
     sock.settimeout(recv_timeout)
     try:
@@ -2454,7 +2557,7 @@ def _query_node_short_name_unlocked(ip, timeout=0.5, source_ip=None):
         poll += struct.pack("<H", ARTNET_OPCODE_POLL)
         poll += struct.pack(">H", ARTNET_VERSION)
         poll += bytes([0x00, 0x00])
-        sock.sendto(bytes(poll), (ip, ARTNET_PORT))
+        sock.sendto(bytes(poll), (ip, port))
 
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -2491,6 +2594,7 @@ def sync_device_name_to_receiver(ip, short_name, source_ip=None, timeout=1.5, de
             ip,
             timeout=min(0.5, remaining),
             source_ip=source_ip,
+            port=dest_port,
         )
         if actual and actual.strip()[:17] == expected:
             return True, ""
@@ -2498,27 +2602,27 @@ def sync_device_name_to_receiver(ip, short_name, source_ip=None, timeout=1.5, de
     return False, "receiver did not confirm name save"
 
 
-def query_show_info(ip, timeout=0.35, sock=None, source_ip=None):
+def query_show_info(ip, timeout=0.35, sock=None, source_ip=None, port=ARTNET_PORT):
     if sock is not None:
         return _query_show_info_unlocked(
-            ip, timeout=timeout, sock=sock, source_ip=source_ip)
+            ip, timeout=timeout, sock=sock, source_ip=source_ip, port=port)
     with _artnet_query_lock:
         return _query_show_info_unlocked(
-            ip, timeout=timeout, source_ip=source_ip)
+            ip, timeout=timeout, source_ip=source_ip, port=port)
 
 
-def _query_show_info_unlocked(ip, timeout=0.35, sock=None, source_ip=None):
+def _query_show_info_unlocked(ip, timeout=0.35, sock=None, source_ip=None, port=ARTNET_PORT):
     """Read character/performer strings stored on a receiver."""
     owns_sock = sock is None
     if owns_sock:
-        sock = _bind_artnet_query_socket(source_ip=source_ip)
+        sock = _bind_artnet_query_socket(source_ip=source_ip, port=port)
         sock.settimeout(max(0.05, timeout))
     else:
         sock.settimeout(max(0.05, timeout))
 
     try:
         pkt = build_show_info_packet(SHOW_INFO_MODE_READ)
-        sock.sendto(pkt, (ip, ARTNET_PORT))
+        sock.sendto(pkt, (ip, port))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -2540,11 +2644,17 @@ def _query_show_info_unlocked(ip, timeout=0.35, sock=None, source_ip=None):
 #  AUDIO COMMAND — ArtAudioCmd (opcode 0x8300)
 # ======================================================================
 
-def send_audio_cmd(ip, cmd, filename="", volume=100, duration=0, source_ip=None, dest_port=None):
+def send_audio_cmd(ip, cmd, filename="", volume=100, duration=0, delay_ms=0, source_ip=None, dest_port=None):
     # 64-char filename limit matches firmware 4.18+ buffers and the PTR
     # telemetry clamp. Firmware 4.17 and earlier truncates at 32 on receive.
     name_bytes = filename.encode("ascii", errors="replace")[:64] + b'\x00'
-    if duration and duration > 0:
+    # Trailing u16s after the filename null: [duration][delay]. When delay is
+    # present both are emitted (duration 0 if unset) so the offset is fixed;
+    # old firmware ignores extra bytes, new firmware treats missing fields as 0.
+    if delay_ms and delay_ms > 0:
+        name_bytes += struct.pack("<H", min(int(duration), 65535) if duration else 0)
+        name_bytes += struct.pack("<H", min(int(delay_ms), 65535))
+    elif duration and duration > 0:
         name_bytes += struct.pack("<H", min(int(duration), 65535))
     pkt = bytearray(14 + len(name_bytes))
     pkt[0:8] = ARTNET_HEADER
@@ -2556,10 +2666,11 @@ def send_audio_cmd(ip, cmd, filename="", volume=100, duration=0, source_ip=None,
     # Callers with device records should pass device_show_port(dev).
     _send_udp_packet(ip, pkt, source_ip=source_ip, dest_port=dest_port)
     cmd_name = _AUDIO_CMD_NAMES.get(cmd, str(cmd))
-    dur_str = f" [{duration}s]" if duration else ""
-    file_str = f" \"{filename}\"" if filename else ""
+    dur_str  = f" [{duration}s]"      if duration else ""
+    dly_str  = f" delay={delay_ms}ms" if delay_ms else ""
+    file_str = f" \"{filename}\""     if filename else ""
     netlog.log("OUT", "audio_cmd",
-               f"AudioCmd {cmd_name}{file_str} vol={volume}{dur_str} → {ip}")
+               f"AudioCmd {cmd_name}{file_str} vol={volume}{dur_str}{dly_str} → {ip}")
 
 
 # ======================================================================
@@ -2586,6 +2697,20 @@ def send_lane_ports(ip, port_show, port_setup, port_watch, source_ip=None, dest_
     _send_udp_packet(ip, pkt, source_ip=source_ip, dest_port=dest_port)
 
 
+def _osc_pad(data):
+    """Null-pad to a 4-byte boundary (OSC spec: 1-4 trailing nulls)."""
+    return data + b"\x00" * (4 - len(data) % 4)
+
+
+def send_osc_cue(ip, number, source_ip=None):
+    """Fire a device cue over OSC (/cue/N) — the same path an external OSC
+    controller uses, so it tests the device's boot-loaded cue map directly."""
+    address = f"/cue/{int(number)}".encode("ascii")
+    packet = _osc_pad(address) + _osc_pad(b",")
+    _send_udp_packet(ip, packet, source_ip=source_ip, dest_port=RADIUS_OSC_PORT)
+    netlog.log("OUT", "osc_cmd", f"OSC /cue/{int(number)} → {ip}")
+
+
 def list_audio_files(ip, source_ip=None, dest_port=None):
     try:
         entries = ftp_list_dir(ip, "/", source_ip=source_ip, dest_port=dest_port)
@@ -2604,80 +2729,118 @@ def list_audio_files(ip, source_ip=None, dest_port=None):
 import contextlib as _contextlib
 import io as _io
 
-# One FTP session per device at a time. The receiver runs a single FTP
-# server that is started/stopped by ArtFtpCmd around each session, so two
-# concurrent sessions to the same node tear each other down: whichever
-# finishes first sends the stop command while the other is mid-transfer.
+
+# A browser opens two FTP-backed panels at once (e.g. the audio file browser and
+# the cue map both list the SD card), so concurrent FTP sessions to one device
+# can interleave — one session's `finally: FTP stop` tears down another's
+# in-flight listing. Serialize sessions per device IP.
 _ftp_ip_locks = {}
 _ftp_ip_locks_guard = threading.Lock()
 
 
-def _ftp_lock_for(ip):
+_ftp_depth = threading.local()
+
+
+def _ftp_ip_lock(ip):
+    # Reentrant so a session opened inside another session cannot deadlock;
+    # the depth counter below keeps the inner one from stopping the server.
     with _ftp_ip_locks_guard:
         lock = _ftp_ip_locks.get(ip)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _ftp_ip_locks[ip] = lock
         return lock
 
 
-@_contextlib.contextmanager
-def _ftp_session(ip, source_ip=None, timeout=8.0, dest_port=None):
+def _ftp_open(ip, source_ip, timeout, dest_port, owns_session):
+    """Bring up the device FTP server and connect, retrying the handshake.
+
+    A receiver intermittently is not listening by the time we dial in, which
+    surfaces as a spurious timeout even though the card is fine. Re-send the
+    start command and back off before giving up.
+    """
     import ftplib
-    with _ftp_lock_for(ip):
-        send_ftp_cmd(ip, start=True, source_ip=source_ip, dest_port=dest_port)
-        time.sleep(0.5)
+    last_exc = None
+    for attempt in range(FTP_CONNECT_ATTEMPTS):
+        if owns_session:
+            send_ftp_cmd(ip, start=True, source_ip=source_ip, dest_port=dest_port)
+        time.sleep(FTP_START_SETTLE + FTP_START_SETTLE * attempt)
         ftp = ftplib.FTP()
         try:
             ftp.connect(ip, FTP_PORT, timeout=timeout)
             ftp.login(FTP_USER, FTP_PASSWORD)
-            yield ftp
-            try:
-                ftp.quit()
-            except Exception:
-                pass
-        except Exception:
+            return ftp
+        except Exception as exc:
+            last_exc = exc
             try:
                 ftp.close()
             except Exception:
                 pass
-            raise
+    raise last_exc
+
+
+@_contextlib.contextmanager
+def _ftp_session(ip, source_ip=None, timeout=FTP_CONNECT_TIMEOUT, dest_port=None):
+    with _ftp_ip_lock(ip):
+        # Only the outermost session on this thread owns start/stop, so a
+        # nested session cannot stop the FTP server out from under its caller.
+        depth = getattr(_ftp_depth, "value", 0)
+        _ftp_depth.value = depth + 1
+        owns_session = depth == 0
+        try:
+            ftp = _ftp_open(ip, source_ip, timeout, dest_port, owns_session)
+            try:
+                yield ftp
+                try:
+                    ftp.quit()
+                except Exception:
+                    pass
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+                raise
         finally:
-            send_ftp_cmd(ip, start=False, source_ip=source_ip, dest_port=dest_port)
+            _ftp_depth.value = depth
+            if owns_session:
+                send_ftp_cmd(ip, start=False, source_ip=source_ip, dest_port=dest_port)
 
 
 def _parse_list_line(line):
-    """Parse one FTP LIST line from a receiver.
+    """Parse a SimpleFTPServer LIST line into {name, is_dir, size}.
 
-    SimpleFTPServer's LIST format varies by library version: older builds
-    emit a space-padded unix `ls -l` line (9 whitespace fields including a
-    group column), newer builds emit tab-separated fields with no group
-    (perms, nlink, owner, size, "Jan 01 00:00", name). Parse tabs first —
-    tab-splitting also keeps filenames with spaces intact.
+    SimpleFTPServer (SD storage, the Radius firmware's FTP server) omits the
+    group field, producing 8 whitespace-separated fields:
+      permissions links user size month day time filename
+    Standard Unix ls long format has 9 fields (group between user and size):
+      permissions links user group size month day time/year filename
+    Handle both, or the Radius SD listing comes back empty.
+
+    SimpleFTPServer delimits with tabs, so split on those when present rather
+    than counting whitespace tokens: a filename containing a space makes an
+    8-field line look like a 9-field one, which silently truncates the name to
+    the text after its last space and reports the size as 0.
     """
     if "\t" in line:
-        parts = [p for p in line.split("\t") if p.strip()]
-        if len(parts) < 3:
+        parts = line.split("\t", 5)
+        if len(parts) < 6:
             return None
-        size = 0
-        for token in (p.strip() for p in parts[1:-1]):
-            if token.isdigit():
-                # nlink comes first and is overwritten; the size column is
-                # the last standalone numeric field before the date.
-                size = int(token)
-        return {
-            "name": parts[-1].strip(),
-            "is_dir": parts[0].lstrip().startswith("d"),
-            "size": size,
-        }
-    parts = line.split(None, 8)
-    if len(parts) < 9:
-        return None
+        perms, raw_size, name = parts[0], parts[3], parts[5]
+    else:
+        parts = line.split(None, 8)
+        n = len(parts)
+        if n == 9:
+            perms, raw_size, name = parts[0], parts[4], parts[8]
+        elif n == 8:
+            perms, raw_size, name = parts[0], parts[3], parts[7]
+        else:
+            return None
     try:
-        size = int(parts[4])
+        size = int(raw_size)
     except ValueError:
         size = 0
-    return {"name": parts[8], "is_dir": parts[0].startswith("d"), "size": size}
+    return {"name": name, "is_dir": perms.startswith("d"), "size": size}
 
 
 def ftp_list_dir(ip, path="/", source_ip=None, dest_port=None):
@@ -2702,20 +2865,82 @@ def ftp_download(ip, path, source_ip=None, dest_port=None):
     return buf.getvalue()
 
 
-def ftp_upload(ip, path, data, source_ip=None, progress_callback=None, dest_port=None):
+# Radius receivers intermittently abort an upload mid-file with "552 Probably
+# insufficient storage space": SimpleFTPServer's doStore() treats any short SD
+# write as fatal and drops the data connection (seen on hardware even with a
+# near-empty card). The bytes already written are intact, so instead of
+# restarting from zero, read the partial file's SIZE and APPE the rest.
+FTP_UPLOAD_STALLED_ATTEMPTS = 4   # give up after this many attempts with no progress
+FTP_UPLOAD_MAX_SESSIONS = 200     # hard ceiling, whatever the progress
+FTP_UPLOAD_RETRY_PAUSE = 0.3
+
+
+def _ftp_remote_size(ftp, path):
+    """SIZE of a remote file in bytes, or None if unavailable."""
+    try:
+        ftp.voidcmd("TYPE I")
+        size = ftp.size(path)
+        return int(size) if size is not None else None
+    except Exception:
+        return None
+
+
+def ftp_upload(ip, path, data, source_ip=None, progress_callback=None, dest_port=None,
+               stalled_attempts=FTP_UPLOAD_STALLED_ATTEMPTS):
+    """Upload ``data`` to ``path``, resuming with APPE after mid-file aborts.
+
+    Keeps resuming as long as each session makes progress; raises the last
+    error after ``stalled_attempts`` sessions in a row add nothing. Success
+    means the receiver reports a SIZE equal to ``len(data)``.
+    """
     total = len(data)
-    with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
-        if progress_callback:
-            transferred = [0]
+    offset = 0
+    resumes = 0
+    stalled = 0
+    last_exc = None
+    for attempt in range(FTP_UPLOAD_MAX_SESSIONS):
+        try:
+            with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
+                sent = [offset]
 
-            def _cb(block):
-                transferred[0] += len(block)
-                progress_callback(transferred[0], total)
+                def _cb(block):
+                    sent[0] += len(block)
+                    if progress_callback:
+                        progress_callback(min(sent[0], total), total)
 
-            ftp.storbinary(f"STOR {path}", _io.BytesIO(data), callback=_cb)
-        else:
-            ftp.storbinary(f"STOR {path}", _io.BytesIO(data))
-    netlog.log("OUT", "ftp_upload", f"FTP upload {path} ({total} bytes) → {ip}")
+                if offset == 0:
+                    ftp.storbinary(f"STOR {path}", _io.BytesIO(data), callback=_cb)
+                else:
+                    ftp.storbinary(f"APPE {path}", _io.BytesIO(data[offset:]), callback=_cb)
+                remote = _ftp_remote_size(ftp, path)
+            if remote is None or remote == total:
+                # No SIZE support → trust the 226 reply (previous behaviour).
+                break
+            last_exc = IOError(f"remote size {remote} != {total} after upload")
+        except Exception as exc:  # noqa: BLE001 — any abort → measure and resume
+            last_exc = exc
+            remote = None
+            try:
+                with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
+                    remote = _ftp_remote_size(ftp, path)
+            except Exception:
+                remote = None
+            if remote == total:
+                break  # the last chunk landed; only the final reply was lost
+        # Resume from what landed; restart if we cannot tell or it overshot.
+        new_offset = remote if remote is not None and 0 < remote < total else 0
+        stalled = stalled + 1 if new_offset <= offset else 0
+        offset = new_offset
+        resumes += 1
+        if stalled >= stalled_attempts:
+            raise last_exc if last_exc else IOError(f"FTP upload {path} stalled at {offset}/{total}")
+        netlog.log("OUT", "ftp_upload",
+                   f"FTP upload {path} interrupted ({last_exc!s:.60}) — resuming at {offset}/{total} on {ip}")
+        time.sleep(FTP_UPLOAD_RETRY_PAUSE)
+    else:
+        raise last_exc if last_exc else IOError(f"FTP upload {path} incomplete")
+    extra = f", {resumes} resume(s)" if resumes else ""
+    netlog.log("OUT", "ftp_upload", f"FTP upload {path} ({total} bytes{extra}) → {ip}")
 
 
 def ftp_rename(ip, src, dst, source_ip=None, dest_port=None):

@@ -1,0 +1,17 @@
+{
+  "puck_name": "Puck.js d8c8",
+  "accel_on_release": "reset",
+  "actions": {
+    "press_cycle": [
+      { "type": "audio_play", "file": "fx_woo.wav",   "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_robot.wav", "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_prox.wav",  "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_music.wav", "volume": 80, "loop": true }
+    ],
+    "release": [ { "type": "audio_stop" } ],
+    "accel": [
+      { "type": "fx", "source": "pitch",    "param": "pitch",         "in": [-60, 0, 25], "out": [-24, 0, 6] },
+      { "type": "fx", "source": "roll_abs", "param": "tremolo_depth", "in": [10, 70],     "out": [0, 100] }
+    ]
+  }
+}

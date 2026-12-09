@@ -1,0 +1,11 @@
+{
+  "puck_name": "Puck.js d8c8",
+  "accel_on_release": "reset",
+  "actions": {
+    "accel": [
+      { "type": "fx", "source": "roll",  "param": "pan",           "in": [-60, 60],   "out": [-100, 100] },
+      { "type": "fx", "source": "pitch", "param": "tone",          "in": [-60, 60],   "out": [-100, 100] },
+      { "type": "fx", "source": "shake", "param": "tremolo_depth", "in": [0.05, 1.0], "out": [0, 100] }
+    ]
+  }
+}
