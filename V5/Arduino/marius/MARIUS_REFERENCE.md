@@ -241,14 +241,28 @@ Each entry maps one accelerometer source onto one FX parameter, linearly, clampe
 
 | Field | Required | Notes |
 |---|---|---|
-| `source` | yes | `x`, `y`, `z` (g), `mag` (g, ~1.0 at rest), `shake` (abs(mag-1), 0 at rest), `pitch` / `roll` (degrees) |
+| `source` | yes | `x`, `y`, `z` (g), `mag` (g, ~1.0 at rest), `shake` (abs(mag-1), 0 at rest), `pitch` / `roll` (degrees), `pitch_abs` / `roll_abs` (degrees away from flat, either direction) |
 | `param` | yes | Any FX parameter |
-| `in` | no | Input range; default `[-1, 1]` |
-| `out` | no | Output range; default is the parameter's full range. Reverse it to invert. |
+| `in` | no | Input range `[lo, hi]`, or `[lo, mid, hi]` for two segments; default `[-1, 1]` |
+| `out` | no | Output range, same number of points as `in`; default is the parameter's full range. Reverse it to invert. The 3-point form gives different slopes either side of a centre, e.g. `"in": [-60, 0, 25], "out": [-24, 0, 6]`. |
 
 Up to 8 mappings. The Puck sends accel only **while the button is held**, so the
 gesture is "hold and move". On release the values hold, or return to neutral with
 `"accel_on_release": "reset"`.
+
+### About `shake`
+
+`shake` is how far the total acceleration differs from 1 g. Held still at any angle the Puck
+only feels gravity, so shake is ~0; quick flicks, jabs, taps and sudden stops push it up
+(roughly 0.1 for a gentle flick, 0.5–1+ for a sharp jolt). The Puck reports at 12.5 Hz, so
+fast vibration is undersampled — shake reads as "how violent is the movement right now",
+not as a steady tremor rate.
+
+The accelerometer cannot tell gravity from movement. `pitch` and `roll` assume the only
+force is gravity, so **while you shake, the pitch/roll readings jump around too** — any
+tilt mappings will wobble during a shake. Pitch/speed/pan/level are smoothed (~60 ms), which
+softens but does not remove this. Use shake for gestures where that wobble is fine (or
+desirable), or give it its own parameter and keep tilt gestures slow.
 
 ### Bench testing without a Puck
 

@@ -99,13 +99,19 @@ struct MariusAction {
 #define MARIUS_ACCEL_SRC_PITCH 4   // degrees, -90..90
 #define MARIUS_ACCEL_SRC_ROLL  5   // degrees, -180..180
 #define MARIUS_ACCEL_SRC_SHAKE 6   // |mag - 1| — 0 at rest, grows with motion
+#define MARIUS_ACCEL_SRC_PITCH_ABS 7  // |pitch| — tilt away from flat, either way
+#define MARIUS_ACCEL_SRC_ROLL_ABS  8  // |roll|  — roll away from flat, either way
+#define MARIUS_ACCEL_SRC_COUNT 9
 #define MARIUS_ACCEL_MAPS_MAX  8
 
+// "in"/"out" take 2 points [lo, hi] or 3 points [lo, mid, hi] — the 3-point
+// form is two linear segments, e.g. different slopes either side of flat.
 struct MariusAccelMap {
     uint8_t source;
     uint8_t param;           // FxParam
-    float   inMin, inMax;
-    float   outMin, outMax;
+    bool    hasMid;
+    float   inMin, inMid, inMax;
+    float   outMin, outMid, outMax;
 };
 
 static MariusAccelMap _mariusAccelMaps[MARIUS_ACCEL_MAPS_MAX];
@@ -607,6 +613,8 @@ static uint8_t _mariusAccelSourceFromName(const char* s) {
     if (strcasecmp(s, "pitch") == 0) return MARIUS_ACCEL_SRC_PITCH;
     if (strcasecmp(s, "roll") == 0)  return MARIUS_ACCEL_SRC_ROLL;
     if (strcasecmp(s, "shake") == 0) return MARIUS_ACCEL_SRC_SHAKE;
+    if (strcasecmp(s, "pitch_abs") == 0) return MARIUS_ACCEL_SRC_PITCH_ABS;
+    if (strcasecmp(s, "roll_abs") == 0)  return MARIUS_ACCEL_SRC_ROLL_ABS;
     return 255;
 }
 
@@ -632,18 +640,34 @@ static void _mariusParseAccelMaps(JsonArray arr) {
         }
         JsonArray in = obj["in"].as<JsonArray>();
         JsonArray out = obj["out"].as<JsonArray>();
+        size_t inN  = in.isNull()  ? 0 : in.size();
+        size_t outN = out.isNull() ? 0 : out.size();
+        if ((inN == 3) != (outN == 3) && inN && outN) {
+            Serial.println("[Marius]   accel: 3-point in/out must both have 3 values — skipped");
+            continue;
+        }
+        m.hasMid = (inN == 3 && outN == 3);
         // Defaults: ±1 g in → the param's full range out
-        m.inMin  = (!in.isNull()  && in.size()  == 2) ? in[0].as<float>()  : -1.0f;
-        m.inMax  = (!in.isNull()  && in.size()  == 2) ? in[1].as<float>()  :  1.0f;
-        m.outMin = (!out.isNull() && out.size() == 2) ? out[0].as<float>() : FX_PARAMS[m.param].minV;
-        m.outMax = (!out.isNull() && out.size() == 2) ? out[1].as<float>() : FX_PARAMS[m.param].maxV;
-        if (m.inMax == m.inMin) {
-            Serial.println("[Marius]   accel: in range is zero-width — skipped");
+        m.inMin  = inN  >= 2 ? in[0].as<float>()  : -1.0f;
+        m.inMax  = inN  >= 2 ? in[inN - 1].as<float>() : 1.0f;
+        m.outMin = outN >= 2 ? out[0].as<float>() : FX_PARAMS[m.param].minV;
+        m.outMax = outN >= 2 ? out[outN - 1].as<float>() : FX_PARAMS[m.param].maxV;
+        m.inMid  = m.hasMid ? in[1].as<float>()  : 0.0f;
+        m.outMid = m.hasMid ? out[1].as<float>() : 0.0f;
+        bool bad = m.hasMid ? !(m.inMin < m.inMid && m.inMid < m.inMax)
+                            : (m.inMax == m.inMin);
+        if (bad) {
+            Serial.println("[Marius]   accel: in points must be distinct and increasing — skipped");
             continue;
         }
         _mariusAccelMaps[_mariusAccelMapCount++] = m;
-        Serial.printf("[Marius]   accel %s: [%g,%g] -> [%g,%g]\n",
-                      fxParamName(m.param), m.inMin, m.inMax, m.outMin, m.outMax);
+        if (m.hasMid)
+            Serial.printf("[Marius]   accel %s: [%g,%g,%g] -> [%g,%g,%g]\n",
+                          fxParamName(m.param), m.inMin, m.inMid, m.inMax,
+                          m.outMin, m.outMid, m.outMax);
+        else
+            Serial.printf("[Marius]   accel %s: [%g,%g] -> [%g,%g]\n",
+                          fxParamName(m.param), m.inMin, m.inMax, m.outMin, m.outMax);
     }
 }
 
@@ -657,7 +681,7 @@ static void _mariusHandleAccel(const char* args) {
     if (_mariusAccelMapCount == 0) return;
 
     float mag = sqrtf(x * x + y * y + z * z);
-    float src[7];
+    float src[MARIUS_ACCEL_SRC_COUNT];
     src[MARIUS_ACCEL_SRC_X]     = x;
     src[MARIUS_ACCEL_SRC_Y]     = y;
     src[MARIUS_ACCEL_SRC_Z]     = z;
@@ -665,13 +689,21 @@ static void _mariusHandleAccel(const char* args) {
     src[MARIUS_ACCEL_SRC_PITCH] = atan2f(-x, sqrtf(y * y + z * z)) * 57.29578f;
     src[MARIUS_ACCEL_SRC_ROLL]  = atan2f(y, z) * 57.29578f;
     src[MARIUS_ACCEL_SRC_SHAKE] = fabsf(mag - 1.0f);
+    src[MARIUS_ACCEL_SRC_PITCH_ABS] = fabsf(src[MARIUS_ACCEL_SRC_PITCH]);
+    src[MARIUS_ACCEL_SRC_ROLL_ABS]  = fabsf(src[MARIUS_ACCEL_SRC_ROLL]);
 
     for (uint8_t i = 0; i < _mariusAccelMapCount; i++) {
         const MariusAccelMap& m = _mariusAccelMaps[i];
-        float t = (src[m.source] - m.inMin) / (m.inMax - m.inMin);
+        float v = src[m.source];
+        float a0 = m.inMin, a1 = m.inMax, b0 = m.outMin, b1 = m.outMax;
+        if (m.hasMid) {   // pick the segment the value falls in
+            if (v < m.inMid) { a1 = m.inMid; b1 = m.outMid; }
+            else             { a0 = m.inMid; b0 = m.outMid; }
+        }
+        float t = (v - a0) / (a1 - a0);
         if (t < 0.0f) t = 0.0f;
         if (t > 1.0f) t = 1.0f;
-        fxSet(m.param, m.outMin + t * (m.outMax - m.outMin));
+        fxSet(m.param, b0 + t * (b1 - b0));
     }
 }
 

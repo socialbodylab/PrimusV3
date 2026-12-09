@@ -129,7 +129,7 @@ static float    _fxPanPhase    = 0.0f;
 static bool     _fxSummaryChanged = true;
 
 // Register params (bass/treble/earspeaker) are discrete and jump directly;
-// level/pan are smoothed (FX_SMOOTH_TAU_S).
+// level/pan/speed/pitch are smoothed (FX_SMOOTH_TAU_S).
 static uint32_t _fxSciHoldUntil = 0;     // millis() before which SCI needs DREQ
 static uint32_t _fxStatVolWrites = 0;
 static uint32_t _fxStatVolDeferred = 0;
@@ -142,7 +142,7 @@ static uint32_t _fxRateLastCheckMs = 0;
 static uint32_t _fxRateFastUntil = 0;
 
 static bool _fxIsContinuous(uint8_t p) {
-  return p == FX_LEVEL || p == FX_PAN;
+  return p == FX_LEVEL || p == FX_PAN || p == FX_SPEED || p == FX_PITCH;
 }
 
 uint8_t fxParamFromName(const char* name) {
@@ -394,7 +394,9 @@ void fxUpdate() {
   for (uint8_t i = 0; i < FX_PARAM_COUNT; i++) {
     if (!_fxIsContinuous(i)) continue;
     float d = _fxTarget[i] - _fxValue[i];
-    if (fabsf(d) > 0.05f) {
+    // Snap threshold relative to the param's range (speed spans 1.75, pan 200).
+    float eps = (FX_PARAMS[i].maxV - FX_PARAMS[i].minV) * 0.0005f;
+    if (fabsf(d) > eps) {
       _fxValue[i] += d * (1.0f - expf(-dt / FX_SMOOTH_TAU_S));
       _fxVolDirty = true;
     } else if (d != 0.0f) {
@@ -407,8 +409,6 @@ void fxUpdate() {
   _fxValue[FX_TREMOLO_RATE]  = _fxTarget[FX_TREMOLO_RATE];
   _fxValue[FX_AUTOPAN_DEPTH] = _fxTarget[FX_AUTOPAN_DEPTH];
   _fxValue[FX_AUTOPAN_RATE]  = _fxTarget[FX_AUTOPAN_RATE];
-  _fxValue[FX_SPEED]         = _fxTarget[FX_SPEED];
-  _fxValue[FX_PITCH]         = _fxTarget[FX_PITCH];
   _fxValue[FX_VIBRATO_DEPTH] = _fxTarget[FX_VIBRATO_DEPTH];
   _fxValue[FX_VIBRATO_RATE]  = _fxTarget[FX_VIBRATO_RATE];
   if (_fxValue[FX_VIBRATO_DEPTH] > 0.0f) {

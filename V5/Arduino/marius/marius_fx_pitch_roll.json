@@ -5,8 +5,8 @@
     "press":   [ { "type": "audio_play", "file": "fx_loop2.wav", "volume": 80, "loop": true } ],
     "release": [ { "type": "audio_stop" } ],
     "accel": [
-      { "type": "fx", "source": "pitch", "param": "pitch",         "in": [-50, 25], "out": [-12, 6] },
-      { "type": "fx", "source": "roll",  "param": "tremolo_depth", "in": [10, 70],  "out": [0, 100] }
+      { "type": "fx", "source": "pitch",    "param": "pitch",         "in": [-60, 0, 25], "out": [-24, 0, 6] },
+      { "type": "fx", "source": "roll_abs", "param": "tremolo_depth", "in": [10, 70],     "out": [0, 100] }
     ]
   }
 }
