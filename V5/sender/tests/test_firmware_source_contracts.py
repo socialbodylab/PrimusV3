@@ -223,13 +223,24 @@ class FxHeaderContracts(unittest.TestCase):
         body = function_body(self.fx, "static void _fxWriteVolumeImpl(")
         self.assertIn("VS1053_MAX_SAFE_ATTENUATION", body)
 
-    def test_every_sci_write_is_dreq_gated(self):
-        # Adafruit sciWrite() does not wait for DREQ; a write while DREQ is
-        # low (after reset/sineTest) can be dropped and corrupt chip state.
+    def test_every_sci_write_is_settle_gated(self):
+        # Adafruit sciWrite() does not wait for DREQ; right after a reset /
+        # sineTest a write while DREQ is low can be dropped and corrupt chip
+        # state. fx.h requires DREQ during a settle window after any reset.
+        # It must NOT require DREQ during normal playback: DREQ is low there
+        # because the FIFO is full, and gating on it dropped nearly every
+        # tremolo write (4.21 bug).
+        ready = function_body(self.fx, "static bool _fxSciReady(")
+        ready = ready[:ready.index("\n}\n") + 3]
+        self.assertIn("_fxSciHoldUntil", ready)
+        self.assertIn("_fxDreqHigh()", ready)
         regs = function_body(self.fx, "static void _fxApplyRegisters(")
-        self.assertLess(regs.index("_fxDreqHigh()"), regs.index("sciWrite("))
+        self.assertLess(regs.index("_fxSciReady()"), regs.index("sciWrite("))
         vol = function_body(self.fx, "static void _fxWriteVolumeImpl(")
-        self.assertLess(vol.index("_fxDreqHigh()"), vol.index("setVolume("))
+        self.assertLess(vol.index("_fxSciReady()"), vol.index("setVolume("))
+        reset = function_body(self.fx, "static void _fxOnChipReset(")
+        reset = reset[:reset.index("\n}\n") + 3]
+        self.assertIn("_fxSciHoldUntil = millis() + FX_SCI_SETTLE_MS", reset)
 
     def test_reset_hook_writes_nothing(self):
         # Called right after reset()/sineTest() — DREQ may still be low.

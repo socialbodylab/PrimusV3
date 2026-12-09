@@ -28,8 +28,12 @@
  *     VS1053_MAX_SAFE_ATTENUATION via audio.h's _writeChipVolume path.
  *   - Never unmute a chip audio.h has muted (_lastAppliedVolume == 255).
  *   - Adafruit sciWrite() does not wait for DREQ, and DREQ is low for a while
- *     after any reset/sineTest. Every SCI write here first checks DREQ high
- *     and otherwise defers to the next fxUpdate().
+ *     after any reset/sineTest. For FX_SCI_SETTLE_MS after a reset an SCI
+ *     write requires DREQ high (otherwise it defers to the next fxUpdate()).
+ *     Outside that window writes go straight through, exactly like audio.h's
+ *     own volume writes: during playback DREQ is low most of the time simply
+ *     because the FIFO is full, and gating on it there drops nearly every
+ *     LFO write (4.21 bug: tremolo barely audible).
  *   - Any chip reset clears SCI_BASS and the EarSpeaker bits; audio.h calls
  *     _audioResetHook, which only marks state dirty — the re-apply happens
  *     later in fxUpdate() once DREQ is high.
@@ -49,9 +53,18 @@
 #define FX_SM_EARSPEAKER_LO 0x0010
 #define FX_SM_EARSPEAKER_HI 0x0080
 
-// Volume LFO / smoothing tick. 50 Hz keeps tremolo smooth without hogging
-// the SPI bus the SD card shares (one 2-byte SCI write per tick at most).
-#define FX_TICK_MS 20
+// Volume LFO / smoothing tick. 100 Hz keeps a 10 Hz tremolo smooth; each
+// tick does at most one 2-byte SCI_VOL write (~tens of µs on the SPI bus the
+// SD card shares).
+#define FX_TICK_MS 10
+// After a chip reset / sineTest, require DREQ high for this long before any
+// SCI write (the documented post-reset hazard).
+#define FX_SCI_SETTLE_MS 250
+// Tremolo depth 100 = this many dB of dip at the LFO trough.
+#define FX_TREMOLO_MAX_DB 30.0f
+// Time constant for smoothing level/pan toward their targets (12.5 Hz accel
+// steps are 80 ms apart).
+#define FX_SMOOTH_TAU_S 0.06f
 
 enum FxParam : uint8_t {
   FX_LEVEL = 0, FX_PAN, FX_TREBLE, FX_TREBLE_FREQ, FX_BASS, FX_BASS_FREQ,
@@ -88,9 +101,12 @@ static float    _fxTremPhase   = 0.0f;       // radians
 static float    _fxPanPhase    = 0.0f;
 static bool     _fxSummaryChanged = true;
 
-// Smoothing per tick for continuous params (level/pan): ~0.1 s to settle.
-// Register params (bass/treble/earspeaker) are discrete and jump directly.
-#define FX_SMOOTH 0.35f
+// Register params (bass/treble/earspeaker) are discrete and jump directly;
+// level/pan are smoothed (FX_SMOOTH_TAU_S).
+static uint32_t _fxSciHoldUntil = 0;     // millis() before which SCI needs DREQ
+static uint32_t _fxStatVolWrites = 0;
+static uint32_t _fxStatVolDeferred = 0;
+static uint32_t _fxStatRegWrites = 0;
 
 static bool _fxIsContinuous(uint8_t p) {
   return p == FX_LEVEL || p == FX_PAN;
@@ -141,6 +157,13 @@ static bool _fxDreqHigh() {
   return digitalRead(MM_DREQ_PIN) == HIGH;
 }
 
+// True when an SCI write is safe now: always outside the post-reset settle
+// window, and inside it only once DREQ is high.
+static bool _fxSciReady() {
+  if ((int32_t)(millis() - _fxSciHoldUntil) >= 0) return true;
+  return _fxDreqHigh();
+}
+
 // Linear gain (0..1] → extra SCI_VOL attenuation steps (0.5 dB each).
 static uint8_t _fxGainToSteps(float g) {
   if (g <= 0.0005f) return 254;               // effectively silent (clamped later)
@@ -158,9 +181,11 @@ static uint8_t _fxGainToSteps(float g) {
 static void _fxWriteVolumeImpl(uint8_t baseAtten, bool force) {
   float level = _fxValue[FX_LEVEL] / 100.0f;
 
-  // Tremolo: gain dips by up to depth at the LFO trough.
-  float tremDepth = _fxValue[FX_TREMOLO_DEPTH] / 100.0f;
-  float trem = 1.0f - tremDepth * (0.5f + 0.5f * sinf(_fxTremPhase));
+  // Tremolo in the dB domain (what the ear hears as even): dips by up to
+  // depth% of FX_TREMOLO_MAX_DB at the LFO trough.
+  float tremDb = (_fxValue[FX_TREMOLO_DEPTH] / 100.0f) * FX_TREMOLO_MAX_DB *
+                 (0.5f - 0.5f * cosf(_fxTremPhase));
+  float trem = powf(10.0f, -tremDb / 20.0f);
 
   // Pan + autopan, equal-power, normalised so centre is 0 dB per side.
   float pan = _fxValue[FX_PAN] / 100.0f +
@@ -180,8 +205,9 @@ static void _fxWriteVolumeImpl(uint8_t baseAtten, bool force) {
   if (r > VS1053_MAX_SAFE_ATTENUATION) r = VS1053_MAX_SAFE_ATTENUATION;
 
   if (!force && (uint8_t)l == _fxLastL && (uint8_t)r == _fxLastR) return;
-  if (!_fxDreqHigh()) { _fxVolDirty = true; return; }   // retry next tick
+  if (!_fxSciReady()) { _fxVolDirty = true; _fxStatVolDeferred++; return; }
   _musicMaker.setVolume((uint8_t)l, (uint8_t)r);
+  _fxStatVolWrites++;
   _fxLastL = (uint8_t)l;
   _fxLastR = (uint8_t)r;
 }
@@ -198,6 +224,7 @@ static void _fxOnChipReset() {
   _fxLastR    = 0xFF;
   _fxRegsDirty = true;
   _fxVolDirty  = true;
+  _fxSciHoldUntil = millis() + FX_SCI_SETTLE_MS;
 }
 
 static uint16_t _fxBassRegister() {
@@ -210,12 +237,12 @@ static uint16_t _fxBassRegister() {
 }
 
 static void _fxApplyRegisters() {
-  if (!_audioHwReady || !_fxDreqHigh()) return;   // stay dirty, retry
+  if (!_audioHwReady || !_fxSciReady()) return;   // stay dirty, retry
   uint16_t bass = _fxBassRegister();
   if (bass != _fxLastBass) {
     _musicMaker.sciWrite(FX_SCI_BASS, bass);
     _fxLastBass = bass;
-    if (!_fxDreqHigh()) return;                   // finish next tick
+    _fxStatRegWrites++;
   }
   uint8_t es = (uint8_t)lroundf(_fxValue[FX_EARSPEAKER]);
   if (es != _fxLastEs) {
@@ -226,6 +253,7 @@ static void _fxApplyRegisters() {
     mode |= VS1053_MODE_SM_SDINEW;                // never drop native SPI mode
     _musicMaker.sciWrite(FX_SCI_MODE, mode);
     _fxLastEs = es;
+    _fxStatRegWrites++;
   }
   _fxRegsDirty = false;
 }
@@ -257,7 +285,7 @@ void fxUpdate() {
     if (!_fxIsContinuous(i)) continue;
     float d = _fxTarget[i] - _fxValue[i];
     if (fabsf(d) > 0.05f) {
-      _fxValue[i] += d * FX_SMOOTH;
+      _fxValue[i] += d * (1.0f - expf(-dt / FX_SMOOTH_TAU_S));
       _fxVolDirty = true;
     } else if (d != 0.0f) {
       _fxValue[i] = _fxTarget[i];
@@ -304,6 +332,9 @@ bool fxSummary(char* out, size_t len) {
 }
 
 void fxPrint() {
+  Serial.printf("[FX] chip writes: vol=%lu deferred=%lu regs=%lu\n",
+                (unsigned long)_fxStatVolWrites, (unsigned long)_fxStatVolDeferred,
+                (unsigned long)_fxStatRegWrites);
   Serial.println("[FX] current values:");
   for (uint8_t i = 0; i < FX_PARAM_COUNT; i++) {
     Serial.printf("[FX]   %-14s %7.2f  (%g..%g)\n", FX_PARAMS[i].name,
