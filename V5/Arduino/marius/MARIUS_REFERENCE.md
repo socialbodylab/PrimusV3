@@ -204,17 +204,21 @@ the ESP32. There is no reverb, delay or pitch shift on this hardware.
 | `treble_freq` | 1–15 | 10 | Treble corner, kHz |
 | `bass` | 0–15 | 0 | Bass enhancement, dB (SCI_BASS) |
 | `bass_freq` | 2–15 | 10 | Bass corner, ×10 Hz (20–150 Hz) |
-| `earspeaker` | 0–3 | 0 | EarSpeaker spatial widening: off / low / mid / high |
-| `tremolo_depth` | 0–100 | 0 | LFO on level |
-| `tremolo_rate` | 0.1–20 | 4 | Hz |
+| `tone` | -100–100 | 0 | One-knob dark ↔ light: -100 = treble -12 dB above 1 kHz + bass +10 dB; +100 = treble +10.5 dB above 3 kHz. Overrides `treble`/`bass` while ≠ 0 |
+| `earspeaker` | 0–3 | 0 | EarSpeaker spatial widening (headphones; not used in the examples) |
+| `tremolo_depth` | 0–100 | 0 | LFO on level, in dB: 100 = 60 dB dip (≈ silence at the trough) |
+| `tremolo_rate` | 0.1–40 | 4 | Hz |
 | `autopan_depth` | 0–100 | 0 | LFO on pan |
-| `autopan_rate` | 0.1–20 | 0.5 | Hz |
+| `autopan_rate` | 0.1–40 | 0.5 | Hz (above ~15 Hz it becomes a buzzy roughness rather than movement) |
 
 Things to know:
 - Effects are heard only while a track is playing. They persist across tracks
   until changed or reset, and are re-applied after the chip resets on a track switch.
-- `level`, `pan` and the LFOs are smoothed on the device (50 Hz updates), so 12.5 Hz
-  accel data does not step audibly. `treble`/`bass`/`earspeaker` are stepped registers.
+- `level`, `pan` and the LFOs run on the device at 200 Hz, and `level`/`pan` are smoothed, so
+  12.5 Hz accel data does not step audibly. `tone`/`treble`/`bass`/`earspeaker` are 4-bit chip
+  registers, so slow sweeps move in small steps.
+- VS1053 bass can only boost (no cut); "darker" comes from cutting treble with a low corner.
+- Overdrive: volume 100 + `bass 15` + `treble 7` clips the chip — crude, but it is distortion.
 - Mono files: `pan` and `autopan` still work (they set each channel's level), but
   `earspeaker` needs stereo material to do anything.
 - EarSpeaker is designed for headphones; on a single speaker it is subtle.
@@ -248,7 +252,9 @@ fx show                 # print all parameters
 fx pan -80
 fx tremolo_depth 60
 fx tremolo_rate 6
-fx earspeaker 3
+fx tone -100
+fx autopan_depth 100
+fx autopan_rate 12
 fx reset
 ```
 
@@ -347,14 +353,10 @@ Start a looping track from Radius Central, then hold the button and move.
   "puck_name": "Puck.js d8c8",
   "accel_on_release": "reset",
   "actions": {
-    "press_cycle": [
-      { "type": "fx", "param": "earspeaker", "value": 0 },
-      { "type": "fx", "param": "earspeaker", "value": 3 }
-    ],
     "accel": [
-      { "type": "fx", "source": "roll",  "param": "pan",           "in": [-60, 60],  "out": [-100, 100] },
-      { "type": "fx", "source": "pitch", "param": "treble",        "in": [-60, 60],  "out": [-8, 7] },
-      { "type": "fx", "source": "shake", "param": "tremolo_depth", "in": [0.05, 1.0], "out": [0, 90] }
+      { "type": "fx", "source": "roll",  "param": "pan",           "in": [-60, 60],   "out": [-100, 100] },
+      { "type": "fx", "source": "pitch", "param": "tone",          "in": [-60, 60],   "out": [-100, 100] },
+      { "type": "fx", "source": "shake", "param": "tremolo_depth", "in": [0.05, 1.0], "out": [0, 100] }
     ]
   }
 }

@@ -2,14 +2,10 @@
   "puck_name": "Puck.js d8c8",
   "accel_on_release": "reset",
   "actions": {
-    "press_cycle": [
-      { "type": "fx", "param": "earspeaker", "value": 0 },
-      { "type": "fx", "param": "earspeaker", "value": 3 }
-    ],
     "accel": [
       { "type": "fx", "source": "roll",  "param": "pan",           "in": [-60, 60],   "out": [-100, 100] },
-      { "type": "fx", "source": "pitch", "param": "treble",        "in": [-60, 60],   "out": [-8, 7] },
-      { "type": "fx", "source": "shake", "param": "tremolo_depth", "in": [0.05, 1.0], "out": [0, 90] }
+      { "type": "fx", "source": "pitch", "param": "tone",          "in": [-60, 60],   "out": [-100, 100] },
+      { "type": "fx", "source": "shake", "param": "tremolo_depth", "in": [0.05, 1.0], "out": [0, 100] }
     ]
   }
 }

@@ -13,10 +13,12 @@
  *   bass         0–15      SCI_BASS SB_AMPLITUDE, dB of bass enhancement
  *   bass_freq    2–15      SCI_BASS SB_FREQLIMIT, ×10 Hz (boost below)
  *   earspeaker   0–3       SCI_MODE EarSpeaker spatial processing (off..max)
+ *   tone         -100–100  macro: dark (treble cut @1 kHz + bass) .. light
+ *                          (treble boost @3 kHz); overrides treble/bass when ≠ 0
  *   tremolo_depth 0–100    LFO on level (computed here, written as SCI_VOL)
- *   tremolo_rate  0.1–20   Hz
+ *   tremolo_rate  0.1–40   Hz
  *   autopan_depth 0–100    LFO on pan
- *   autopan_rate  0.1–20   Hz
+ *   autopan_rate  0.1–40   Hz
  *
  * Sources of change:
  *   - Marius actions: {"type":"fx","param":"pan","value":-50}, {"type":"fx_reset"}
@@ -53,15 +55,16 @@
 #define FX_SM_EARSPEAKER_LO 0x0010
 #define FX_SM_EARSPEAKER_HI 0x0080
 
-// Volume LFO / smoothing tick. 100 Hz keeps a 10 Hz tremolo smooth; each
-// tick does at most one 2-byte SCI_VOL write (~tens of µs on the SPI bus the
-// SD card shares).
-#define FX_TICK_MS 10
+// Volume LFO / smoothing tick. 200 Hz gives a 40 Hz LFO five points per
+// cycle; each tick does at most one SCI_VOL write (~150 µs at the library's
+// 250 kHz SCI clock — ~3% of loop time with an LFO running, well inside the
+// ~11.6 ms FIFO budget).
+#define FX_TICK_MS 5
 // After a chip reset / sineTest, require DREQ high for this long before any
 // SCI write (the documented post-reset hazard).
 #define FX_SCI_SETTLE_MS 250
 // Tremolo depth 100 = this many dB of dip at the LFO trough.
-#define FX_TREMOLO_MAX_DB 30.0f
+#define FX_TREMOLO_MAX_DB 60.0f   // depth 100 ≈ silence at the trough
 // Time constant for smoothing level/pan toward their targets (12.5 Hz accel
 // steps are 80 ms apart).
 #define FX_SMOOTH_TAU_S 0.06f
@@ -69,7 +72,7 @@
 enum FxParam : uint8_t {
   FX_LEVEL = 0, FX_PAN, FX_TREBLE, FX_TREBLE_FREQ, FX_BASS, FX_BASS_FREQ,
   FX_EARSPEAKER, FX_TREMOLO_DEPTH, FX_TREMOLO_RATE, FX_AUTOPAN_DEPTH,
-  FX_AUTOPAN_RATE, FX_PARAM_COUNT, FX_PARAM_INVALID = 255
+  FX_AUTOPAN_RATE, FX_TONE, FX_PARAM_COUNT, FX_PARAM_INVALID = 255
 };
 
 struct FxParamInfo { const char* name; float minV; float maxV; float neutral; };
@@ -83,9 +86,10 @@ static const FxParamInfo FX_PARAMS[FX_PARAM_COUNT] = {
   { "bass_freq",      2.0f,  15.0f,  10.0f },
   { "earspeaker",     0.0f,   3.0f,   0.0f },
   { "tremolo_depth",  0.0f, 100.0f,   0.0f },
-  { "tremolo_rate",   0.1f,  20.0f,   4.0f },
+  { "tremolo_rate",   0.1f,  40.0f,   4.0f },
   { "autopan_depth",  0.0f, 100.0f,   0.0f },
-  { "autopan_rate",   0.1f,  20.0f,   0.5f },
+  { "autopan_rate",   0.1f,  40.0f,   0.5f },
+  { "tone",        -100.0f, 100.0f,   0.0f },
 };
 
 static float    _fxTarget[FX_PARAM_COUNT];   // requested values
@@ -136,7 +140,7 @@ void fxSet(uint8_t p, float v) {
   if (!_fxIsContinuous(p)) _fxValue[p] = v;
   switch (p) {
     case FX_TREBLE: case FX_TREBLE_FREQ: case FX_BASS: case FX_BASS_FREQ:
-    case FX_EARSPEAKER:
+    case FX_EARSPEAKER: case FX_TONE:
       _fxRegsDirty = true; break;
     default:
       _fxVolDirty = true; break;
@@ -228,10 +232,27 @@ static void _fxOnChipReset() {
 }
 
 static uint16_t _fxBassRegister() {
-  int st_amp  = (int)lroundf(_fxValue[FX_TREBLE]);       // -8..7, 4-bit signed
-  int st_freq = (int)lroundf(_fxValue[FX_TREBLE_FREQ]);  // 1..15
-  int sb_amp  = (int)lroundf(_fxValue[FX_BASS]);         // 0..15
-  int sb_freq = (int)lroundf(_fxValue[FX_BASS_FREQ]);    // 2..15
+  float st_ampf  = _fxValue[FX_TREBLE];
+  float st_freqf = _fxValue[FX_TREBLE_FREQ];
+  float sb_ampf  = _fxValue[FX_BASS];
+  float sb_freqf = _fxValue[FX_BASS_FREQ];
+  float tone = _fxValue[FX_TONE];
+  if (tone < 0.0f) {          // darker: treble cut sliding down to 1 kHz + bass
+    float a = -tone / 100.0f;
+    st_ampf  = -8.0f * a;
+    st_freqf = 10.0f - 9.0f * a;
+    sb_ampf  = 10.0f * a;
+    sb_freqf = 10.0f;
+  } else if (tone > 0.0f) {   // lighter: treble boost sliding down to 3 kHz
+    float a = tone / 100.0f;
+    st_ampf  = 7.0f * a;
+    st_freqf = 10.0f - 7.0f * a;
+    sb_ampf  = 0.0f;
+  }
+  int st_amp  = (int)lroundf(st_ampf);    // -8..7, 4-bit signed
+  int st_freq = (int)lroundf(st_freqf);   // 1..15
+  int sb_amp  = (int)lroundf(sb_ampf);    // 0..15
+  int sb_freq = (int)lroundf(sb_freqf);   // 2..15
   return (uint16_t)(((st_amp & 0x0F) << 12) | ((st_freq & 0x0F) << 8) |
                     ((sb_amp & 0x0F) << 4)  |  (sb_freq & 0x0F));
 }
@@ -318,12 +339,12 @@ void fxUpdate() {
 // Short status line for the TFT / serial, e.g. "P-40 L80 T+3 B10 E2 tr50".
 // Returns true if it changed since the last call.
 bool fxSummary(char* out, size_t len) {
-  snprintf(out, len, "P%+d L%d T%+d B%d E%d tr%d ap%d",
+  snprintf(out, len, "P%+d L%d Tn%+d T%+d B%d tr%d ap%d",
            (int)lroundf(_fxTarget[FX_PAN]),
            (int)lroundf(_fxTarget[FX_LEVEL]),
+           (int)lroundf(_fxTarget[FX_TONE]),
            (int)lroundf(_fxTarget[FX_TREBLE]),
            (int)lroundf(_fxTarget[FX_BASS]),
-           (int)lroundf(_fxTarget[FX_EARSPEAKER]),
            (int)lroundf(_fxTarget[FX_TREMOLO_DEPTH]),
            (int)lroundf(_fxTarget[FX_AUTOPAN_DEPTH]));
   bool changed = _fxSummaryChanged;
