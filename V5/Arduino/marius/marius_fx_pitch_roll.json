@@ -2,8 +2,10 @@
   "puck_name": "Puck.js d8c8",
   "accel_on_release": "reset",
   "actions": {
+    "press":   [ { "type": "audio_play", "file": "fx_loop2.wav", "volume": 80, "loop": true } ],
+    "release": [ { "type": "audio_stop" } ],
     "accel": [
-      { "type": "fx", "source": "pitch", "param": "pitch",         "in": [-45, 45], "out": [-5, 5] },
+      { "type": "fx", "source": "pitch", "param": "pitch",         "in": [-50, 25], "out": [-12, 6] },
       { "type": "fx", "source": "roll",  "param": "tremolo_depth", "in": [10, 70],  "out": [0, 100] }
     ]
   }
