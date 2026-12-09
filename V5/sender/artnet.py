@@ -2865,20 +2865,82 @@ def ftp_download(ip, path, source_ip=None, dest_port=None):
     return buf.getvalue()
 
 
-def ftp_upload(ip, path, data, source_ip=None, progress_callback=None, dest_port=None):
+# Radius receivers intermittently abort an upload mid-file with "552 Probably
+# insufficient storage space": SimpleFTPServer's doStore() treats any short SD
+# write as fatal and drops the data connection (seen on hardware even with a
+# near-empty card). The bytes already written are intact, so instead of
+# restarting from zero, read the partial file's SIZE and APPE the rest.
+FTP_UPLOAD_STALLED_ATTEMPTS = 4   # give up after this many attempts with no progress
+FTP_UPLOAD_MAX_SESSIONS = 200     # hard ceiling, whatever the progress
+FTP_UPLOAD_RETRY_PAUSE = 0.3
+
+
+def _ftp_remote_size(ftp, path):
+    """SIZE of a remote file in bytes, or None if unavailable."""
+    try:
+        ftp.voidcmd("TYPE I")
+        size = ftp.size(path)
+        return int(size) if size is not None else None
+    except Exception:
+        return None
+
+
+def ftp_upload(ip, path, data, source_ip=None, progress_callback=None, dest_port=None,
+               stalled_attempts=FTP_UPLOAD_STALLED_ATTEMPTS):
+    """Upload ``data`` to ``path``, resuming with APPE after mid-file aborts.
+
+    Keeps resuming as long as each session makes progress; raises the last
+    error after ``stalled_attempts`` sessions in a row add nothing. Success
+    means the receiver reports a SIZE equal to ``len(data)``.
+    """
     total = len(data)
-    with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
-        if progress_callback:
-            transferred = [0]
+    offset = 0
+    resumes = 0
+    stalled = 0
+    last_exc = None
+    for attempt in range(FTP_UPLOAD_MAX_SESSIONS):
+        try:
+            with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
+                sent = [offset]
 
-            def _cb(block):
-                transferred[0] += len(block)
-                progress_callback(transferred[0], total)
+                def _cb(block):
+                    sent[0] += len(block)
+                    if progress_callback:
+                        progress_callback(min(sent[0], total), total)
 
-            ftp.storbinary(f"STOR {path}", _io.BytesIO(data), callback=_cb)
-        else:
-            ftp.storbinary(f"STOR {path}", _io.BytesIO(data))
-    netlog.log("OUT", "ftp_upload", f"FTP upload {path} ({total} bytes) → {ip}")
+                if offset == 0:
+                    ftp.storbinary(f"STOR {path}", _io.BytesIO(data), callback=_cb)
+                else:
+                    ftp.storbinary(f"APPE {path}", _io.BytesIO(data[offset:]), callback=_cb)
+                remote = _ftp_remote_size(ftp, path)
+            if remote is None or remote == total:
+                # No SIZE support → trust the 226 reply (previous behaviour).
+                break
+            last_exc = IOError(f"remote size {remote} != {total} after upload")
+        except Exception as exc:  # noqa: BLE001 — any abort → measure and resume
+            last_exc = exc
+            remote = None
+            try:
+                with _ftp_session(ip, source_ip=source_ip, dest_port=dest_port) as ftp:
+                    remote = _ftp_remote_size(ftp, path)
+            except Exception:
+                remote = None
+            if remote == total:
+                break  # the last chunk landed; only the final reply was lost
+        # Resume from what landed; restart if we cannot tell or it overshot.
+        new_offset = remote if remote is not None and 0 < remote < total else 0
+        stalled = stalled + 1 if new_offset <= offset else 0
+        offset = new_offset
+        resumes += 1
+        if stalled >= stalled_attempts:
+            raise last_exc if last_exc else IOError(f"FTP upload {path} stalled at {offset}/{total}")
+        netlog.log("OUT", "ftp_upload",
+                   f"FTP upload {path} interrupted ({last_exc!s:.60}) — resuming at {offset}/{total} on {ip}")
+        time.sleep(FTP_UPLOAD_RETRY_PAUSE)
+    else:
+        raise last_exc if last_exc else IOError(f"FTP upload {path} incomplete")
+    extra = f", {resumes} resume(s)" if resumes else ""
+    netlog.log("OUT", "ftp_upload", f"FTP upload {path} ({total} bytes{extra}) → {ip}")
 
 
 def ftp_rename(ip, src, dst, source_ip=None, dest_port=None):
