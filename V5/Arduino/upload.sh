@@ -394,6 +394,15 @@ esac
 
 BAUD="${BAUD_OVERRIDE:-$DEFAULT_BAUD}"
 FQBN_WITH_OPTIONS="${FQBN}:UploadSpeed=${BAUD}"
+# Diagnostics: PRIMUS_DEBUG_LEVEL=error|warn|info|debug|verbose turns on the
+# ESP32 core's log_x() output (e.g. SD driver "crc error"/"no token" warnings).
+if [[ -n "${PRIMUS_DEBUG_LEVEL:-}" ]]; then
+  case "$PRIMUS_DEBUG_LEVEL" in
+    none|error|warn|info|debug|verbose)
+      FQBN_WITH_OPTIONS="${FQBN_WITH_OPTIONS},DebugLevel=${PRIMUS_DEBUG_LEVEL}" ;;
+    *) err "PRIMUS_DEBUG_LEVEL must be none|error|warn|info|debug|verbose"; exit 1 ;;
+  esac
+fi
 
 if [[ "$WIFI_SSID_OVERRIDE_SET" == true && -z "$WIFI_SSID_OVERRIDE" ]]; then
   err "SSID override cannot be empty."
