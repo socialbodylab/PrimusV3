@@ -1164,6 +1164,11 @@ void handleD2Press() {
 
 void setup() {
   Serial.begin(115200);
+#if defined(CORE_DEBUG_LEVEL) && CORE_DEBUG_LEVEL > 0
+  // Diagnostic builds (upload.sh PRIMUS_DEBUG_LEVEL=...): the S3 uses USB CDC,
+  // and core log_x() output (SD driver warnings etc.) otherwise goes to UART0.
+  Serial.setDebugOutput(true);
+#endif
   delay(500);
 
   Serial.println(FIRMWARE_NAME);
