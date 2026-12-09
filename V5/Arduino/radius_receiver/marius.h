@@ -28,6 +28,7 @@
 
 #include "config.h"
 #include "display.h"
+#include "fx.h"
 #include <ArduinoJson.h>
 #include <SD.h>
 #include <WiFiUdp.h>
@@ -53,6 +54,8 @@ bool audioIsPlaying();  // defined in audio.h (same translation unit)
 #define MARIUS_ACTION_OSC           3
 #define MARIUS_ACTION_ARTNET_AUDIO  4
 #define MARIUS_ACTION_ARTNET_DMX    5
+#define MARIUS_ACTION_FX            6   // set one hardware FX param (fx.h)
+#define MARIUS_ACTION_FX_RESET      7   // all FX params back to neutral
 
 #define MARIUS_ACTIONS_MAX  8
 #define MARIUS_VOLUME_UNSET 255   // use device's current _audioVolume
@@ -79,7 +82,36 @@ struct MariusAction {
     uint16_t dmx_universe;   // 0-based Art-Net universe
     uint16_t dmx_channel;    // 1–512
     uint8_t  dmx_value;      // 0–255
+
+    // fx
+    uint8_t  fx_param;       // FxParam (fx.h)
+    float    fx_value;
 };
+
+// ── Phase 5: accel → hardware FX mappings ─────────────────────────────
+// actions.accel: [{"type":"fx","source":"x","param":"pan",
+//                  "in":[-1,1],"out":[-100,100]}, ...]
+// Sources are the Puck's accelerometer in g; pitch/roll in degrees.
+#define MARIUS_ACCEL_SRC_X     0
+#define MARIUS_ACCEL_SRC_Y     1
+#define MARIUS_ACCEL_SRC_Z     2
+#define MARIUS_ACCEL_SRC_MAG   3   // sqrt(x²+y²+z²) — ~1.0 at rest
+#define MARIUS_ACCEL_SRC_PITCH 4   // degrees, -90..90
+#define MARIUS_ACCEL_SRC_ROLL  5   // degrees, -180..180
+#define MARIUS_ACCEL_SRC_SHAKE 6   // |mag - 1| — 0 at rest, grows with motion
+#define MARIUS_ACCEL_MAPS_MAX  8
+
+struct MariusAccelMap {
+    uint8_t source;
+    uint8_t param;           // FxParam
+    float   inMin, inMax;
+    float   outMin, outMax;
+};
+
+static MariusAccelMap _mariusAccelMaps[MARIUS_ACCEL_MAPS_MAX];
+static uint8_t        _mariusAccelMapCount   = 0;
+static bool           _mariusAccelResetOnRelease = false;  // "accel_on_release": "reset"
+static uint32_t       _mariusAccelCount      = 0;          // lines handled (diagnostics)
 
 #define MARIUS_EVENT_PRESS   0
 #define MARIUS_EVENT_RELEASE 1
@@ -98,9 +130,13 @@ static char        _mariusLastEvent[16]   = {0};  // "PRESS" / "RELEASE" / ""
 static NimBLEAddress     _mariusFoundAddress;
 static volatile bool     _mariusFoundDevice = false;
 
-// Pending event — written by notify callback (BLE task), read by mariusUpdate() (main task).
-static char              _mariusEventLine[64]    = {0};
-static volatile bool     _mariusEventPending     = false;
+// Pending events — written by notify callback (BLE task), read by mariusUpdate() (main task).
+// Separate flags per event type so press+release in the same BLE packet are both handled.
+static volatile bool _mariusPressEventPending   = false;
+static volatile bool _mariusReleaseEventPending = false;
+static volatile bool _mariusSleepEventPending   = false;
+static char          _mariusAccelLine[64]       = {0};
+static volatile bool _mariusAccelEventPending   = false;
 
 // Incoming byte buffer for assembling newline-delimited lines
 static char     _mariusLineBuf[128] = {0};
@@ -114,8 +150,14 @@ static uint8_t      _mariusPressCount   = 0;
 static MariusAction _mariusReleaseActions[MARIUS_ACTIONS_MAX];
 static uint8_t      _mariusReleaseCount = 0;
 
-// mtime-based reload: check every 5 s; skip if SD is busy with audio
-static uint32_t _mariusJsonMtime   = 0;
+// press_cycle: one action per press, round-robin
+static MariusAction _mariusPressCycleActions[MARIUS_ACTIONS_MAX];
+static uint8_t      _mariusPressCycleCount = 0;
+static uint8_t      _mariusPressCycleIndex = 0;
+
+// reload check every 5 s; skip if SD is busy with audio
+// uses file size because ESP32 has no RTC — FAT mtime stays at epoch after FTP writes
+static uint32_t _mariusJsonSize    = 0;
 static uint32_t _mariusMtimeLastMs = 0;
 
 // =====================================================================
@@ -128,10 +170,18 @@ static void _mariusOnNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t l
         if (c == '\n' || c == '\r') {
             if (_mariusLineBufLen > 0) {
                 _mariusLineBuf[_mariusLineBufLen] = '\0';
-                strncpy(_mariusEventLine, _mariusLineBuf, sizeof(_mariusEventLine) - 1);
-                _mariusEventLine[sizeof(_mariusEventLine) - 1] = '\0';
-                _mariusEventPending = true;
-                _mariusLineBufLen   = 0;
+                if (strcmp(_mariusLineBuf, "btn/press") == 0) {
+                    _mariusPressEventPending = true;
+                } else if (strcmp(_mariusLineBuf, "btn/release") == 0) {
+                    _mariusReleaseEventPending = true;
+                } else if (strcmp(_mariusLineBuf, "btn/sleep") == 0) {
+                    _mariusSleepEventPending = true;
+                } else if (strncmp(_mariusLineBuf, "accel ", 6) == 0) {
+                    strncpy(_mariusAccelLine, _mariusLineBuf, sizeof(_mariusAccelLine) - 1);
+                    _mariusAccelLine[sizeof(_mariusAccelLine) - 1] = '\0';
+                    _mariusAccelEventPending = true;
+                }
+                _mariusLineBufLen = 0;
             }
         } else if (_mariusLineBufLen < sizeof(_mariusLineBuf) - 1) {
             _mariusLineBuf[_mariusLineBufLen++] = c;
@@ -220,7 +270,7 @@ static bool _mariusConnect() {
 
 // =====================================================================
 //  Network send helpers (Phase 3)
-//  senderIP, senderKnown, wifiConnected, udp, ARTNET_PORT, OSC_PORT
+//  senderIP, senderKnown, wifiConnected, udp, ARTNET_PORT, PORT_SHOW_DEFAULT, OSC_PORT
 //  are globals defined in radiusV2.ino; visible here in the same TU.
 // =====================================================================
 
@@ -295,7 +345,9 @@ static void _mariusSendArtAudio(const MariusAction& a) {
         pktLen = 15 + fnLen;
     }
 
-    udp.beginPacket(dest, ARTNET_PORT);
+    // Radius nodes take ArtAudioCmd on their Show lane (6456), not the
+    // 6454 discovery/LED port.
+    udp.beginPacket(dest, PORT_SHOW_DEFAULT);
     udp.write(buf, pktLen);
     udp.endPacket();
     Serial.printf("[Marius] ArtAudio -> %s cmd=%d\n", dest.toString().c_str(), a.artnet_cmd);
@@ -353,7 +405,40 @@ void mariusRevert() {
 }
 
 // =====================================================================
-//  mariusFireActions() — dispatch audio actions for an event
+//  _mariusFireOneAction() — dispatch a single action
+// =====================================================================
+
+static void _mariusFireOneAction(const MariusAction& a) {
+    switch (a.type) {
+        case MARIUS_ACTION_AUDIO_PLAY: {
+            uint8_t vol = (a.volume != MARIUS_VOLUME_UNSET) ? a.volume : _audioVolume;
+            if (a.loop) audioLoop(a.file, vol, 0);
+            else        audioPlay(a.file, vol, 0);
+            break;
+        }
+        case MARIUS_ACTION_AUDIO_STOP:
+            audioStop();
+            break;
+        case MARIUS_ACTION_OSC:
+            _mariusSendOsc(a);
+            break;
+        case MARIUS_ACTION_ARTNET_AUDIO:
+            _mariusSendArtAudio(a);
+            break;
+        case MARIUS_ACTION_ARTNET_DMX:
+            _mariusSendArtDmx(a);
+            break;
+        case MARIUS_ACTION_FX:
+            fxSet(a.fx_param, a.fx_value);
+            break;
+        case MARIUS_ACTION_FX_RESET:
+            fxReset();
+            break;
+    }
+}
+
+// =====================================================================
+//  mariusFireActions() — dispatch actions for an event
 // =====================================================================
 
 void mariusFireActions(uint8_t event) {
@@ -363,30 +448,28 @@ void mariusFireActions(uint8_t event) {
                             ? _mariusPressCount    : _mariusReleaseCount;
 
     for (uint8_t i = 0; i < count; i++) {
-        switch (actions[i].type) {
-            case MARIUS_ACTION_AUDIO_PLAY: {
-                uint8_t vol = (actions[i].volume != MARIUS_VOLUME_UNSET)
-                              ? actions[i].volume : _audioVolume;
-                if (actions[i].loop)
-                    audioLoop(actions[i].file, vol, 0);
-                else
-                    audioPlay(actions[i].file, vol, 0);
-                break;
-            }
-            case MARIUS_ACTION_AUDIO_STOP:
-                audioStop();
-                break;
-            case MARIUS_ACTION_OSC:
-                _mariusSendOsc(actions[i]);
-                break;
-            case MARIUS_ACTION_ARTNET_AUDIO:
-                _mariusSendArtAudio(actions[i]);
-                break;
-            case MARIUS_ACTION_ARTNET_DMX:
-                _mariusSendArtDmx(actions[i]);
-                break;
-        }
+        _mariusFireOneAction(actions[i]);
     }
+
+    // press_cycle: fire one action per press, advancing round-robin
+    if (event == MARIUS_EVENT_PRESS && _mariusPressCycleCount > 0) {
+        uint8_t idx = _mariusPressCycleIndex % _mariusPressCycleCount;
+        _mariusPressCycleIndex++;
+        _mariusFireOneAction(_mariusPressCycleActions[idx]);
+    }
+}
+
+// Simulate a button event for testing without a Puck connected.
+void mariusSimulateEvent(uint8_t event) {
+    if (!_mariusConfigured) {
+        Serial.println("[Marius] simulateEvent: no marius.json loaded");
+        return;
+    }
+    const char* label = (event == MARIUS_EVENT_PRESS) ? "PRESS" : "RELEASE";
+    strncpy(_mariusLastEvent, label, sizeof(_mariusLastEvent) - 1);
+    _mariusLastEvent[sizeof(_mariusLastEvent) - 1] = '\0';
+    Serial.print("[Marius] Simulate "); Serial.println(label);
+    mariusFireActions(event);
 }
 
 // =====================================================================
@@ -489,9 +572,116 @@ static void _mariusParseActionArray(JsonArray arr, MariusAction* actions, uint8_
                 a.target_ip[0] ? a.target_ip : "sender");
             (*count)++;
 
+        } else if (strcmp(typeStr, "fx") == 0) {
+            a.type     = MARIUS_ACTION_FX;
+            a.fx_param = fxParamFromName(obj["param"] | "");
+            if (a.fx_param == FX_PARAM_INVALID || !obj["value"].is<float>()) {
+                Serial.println("[Marius]   fx needs a valid param and numeric value — skipped");
+                continue;
+            }
+            a.fx_value = obj["value"].as<float>();
+            Serial.printf("[Marius]   fx %s=%.2f\n", fxParamName(a.fx_param), a.fx_value);
+            (*count)++;
+
+        } else if (strcmp(typeStr, "fx_reset") == 0) {
+            a.type = MARIUS_ACTION_FX_RESET;
+            Serial.println("[Marius]   fx_reset");
+            (*count)++;
+
         } else {
             Serial.printf("[Marius]   unknown action type: %s — skipped\n", typeStr);
         }
+    }
+}
+
+// =====================================================================
+//  Phase 5: accel mappings
+// =====================================================================
+
+static uint8_t _mariusAccelSourceFromName(const char* s) {
+    if (!s) return 255;
+    if (strcasecmp(s, "x") == 0)     return MARIUS_ACCEL_SRC_X;
+    if (strcasecmp(s, "y") == 0)     return MARIUS_ACCEL_SRC_Y;
+    if (strcasecmp(s, "z") == 0)     return MARIUS_ACCEL_SRC_Z;
+    if (strcasecmp(s, "mag") == 0)   return MARIUS_ACCEL_SRC_MAG;
+    if (strcasecmp(s, "pitch") == 0) return MARIUS_ACCEL_SRC_PITCH;
+    if (strcasecmp(s, "roll") == 0)  return MARIUS_ACCEL_SRC_ROLL;
+    if (strcasecmp(s, "shake") == 0) return MARIUS_ACCEL_SRC_SHAKE;
+    return 255;
+}
+
+static void _mariusParseAccelMaps(JsonArray arr) {
+    _mariusAccelMapCount = 0;
+    if (arr.isNull()) return;
+    for (JsonObject obj : arr) {
+        if (_mariusAccelMapCount >= MARIUS_ACCEL_MAPS_MAX) {
+            Serial.println("[Marius]   accel: max mappings reached — rest ignored");
+            break;
+        }
+        const char* typeStr = obj["type"] | "fx";
+        if (strcmp(typeStr, "fx") != 0) {
+            Serial.printf("[Marius]   accel: unsupported type %s — skipped\n", typeStr);
+            continue;
+        }
+        MariusAccelMap m;
+        m.source = _mariusAccelSourceFromName(obj["source"] | "");
+        m.param  = fxParamFromName(obj["param"] | "");
+        if (m.source == 255 || m.param == FX_PARAM_INVALID) {
+            Serial.println("[Marius]   accel: needs valid source and param — skipped");
+            continue;
+        }
+        JsonArray in = obj["in"].as<JsonArray>();
+        JsonArray out = obj["out"].as<JsonArray>();
+        // Defaults: ±1 g in → the param's full range out
+        m.inMin  = (!in.isNull()  && in.size()  == 2) ? in[0].as<float>()  : -1.0f;
+        m.inMax  = (!in.isNull()  && in.size()  == 2) ? in[1].as<float>()  :  1.0f;
+        m.outMin = (!out.isNull() && out.size() == 2) ? out[0].as<float>() : FX_PARAMS[m.param].minV;
+        m.outMax = (!out.isNull() && out.size() == 2) ? out[1].as<float>() : FX_PARAMS[m.param].maxV;
+        if (m.inMax == m.inMin) {
+            Serial.println("[Marius]   accel: in range is zero-width — skipped");
+            continue;
+        }
+        _mariusAccelMaps[_mariusAccelMapCount++] = m;
+        Serial.printf("[Marius]   accel %s: [%g,%g] -> [%g,%g]\n",
+                      fxParamName(m.param), m.inMin, m.inMax, m.outMin, m.outMax);
+    }
+}
+
+// Parse "accel x y z" (floats in g) and drive the mapped FX params.
+// Puck sends at 12.5 Hz while the button is held; fx.h smooths and
+// rate-limits the actual chip writes, so no extra limiting is needed here.
+static void _mariusHandleAccel(const char* args) {
+    float x, y, z;
+    if (sscanf(args, "%f %f %f", &x, &y, &z) != 3) return;
+    _mariusAccelCount++;
+    if (_mariusAccelMapCount == 0) return;
+
+    float mag = sqrtf(x * x + y * y + z * z);
+    float src[7];
+    src[MARIUS_ACCEL_SRC_X]     = x;
+    src[MARIUS_ACCEL_SRC_Y]     = y;
+    src[MARIUS_ACCEL_SRC_Z]     = z;
+    src[MARIUS_ACCEL_SRC_MAG]   = mag;
+    src[MARIUS_ACCEL_SRC_PITCH] = atan2f(-x, sqrtf(y * y + z * z)) * 57.29578f;
+    src[MARIUS_ACCEL_SRC_ROLL]  = atan2f(y, z) * 57.29578f;
+    src[MARIUS_ACCEL_SRC_SHAKE] = fabsf(mag - 1.0f);
+
+    for (uint8_t i = 0; i < _mariusAccelMapCount; i++) {
+        const MariusAccelMap& m = _mariusAccelMaps[i];
+        float t = (src[m.source] - m.inMin) / (m.inMax - m.inMin);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        fxSet(m.param, m.outMin + t * (m.outMax - m.outMin));
+    }
+}
+
+// On release (Puck stops sending accel) optionally return mapped params
+// to neutral; default is to hold the last value.
+static void _mariusAccelRelease() {
+    if (!_mariusAccelResetOnRelease) return;
+    for (uint8_t i = 0; i < _mariusAccelMapCount; i++) {
+        uint8_t p = _mariusAccelMaps[i].param;
+        fxSet(p, FX_PARAMS[p].neutral);
     }
 }
 
@@ -500,11 +690,15 @@ static void _mariusParseActionArray(JsonArray arr, MariusAction* actions, uint8_
 // =====================================================================
 
 void mariusLoad() {
-    _mariusConfigured  = false;
-    _mariusActive      = false;
-    _mariusPuckName[0] = '\0';
-    _mariusPressCount  = 0;
-    _mariusReleaseCount = 0;
+    _mariusConfigured      = false;
+    _mariusActive          = false;
+    _mariusPuckName[0]     = '\0';
+    _mariusPressCount      = 0;
+    _mariusReleaseCount    = 0;
+    _mariusPressCycleCount = 0;
+    _mariusPressCycleIndex = 0;
+    _mariusAccelMapCount   = 0;
+    _mariusAccelResetOnRelease = false;
 
     File f = SD.open("/marius.json");
     if (!f) {
@@ -512,7 +706,7 @@ void mariusLoad() {
         return;
     }
 
-    _mariusJsonMtime = (uint32_t)f.getLastWrite();
+    _mariusJsonSize = (uint32_t)f.size();
 
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, f);
@@ -539,8 +733,16 @@ void mariusLoad() {
     Serial.println("[Marius] release actions:");
     _mariusParseActionArray(doc["actions"]["release"].as<JsonArray>(),
                             _mariusReleaseActions, &_mariusReleaseCount);
-    Serial.printf("[Marius] press:%d release:%d action(s) loaded\n",
-                  _mariusPressCount, _mariusReleaseCount);
+    Serial.println("[Marius] press_cycle actions:");
+    _mariusParseActionArray(doc["actions"]["press_cycle"].as<JsonArray>(),
+                            _mariusPressCycleActions, &_mariusPressCycleCount);
+    Serial.println("[Marius] accel mappings:");
+    _mariusParseAccelMaps(doc["actions"]["accel"].as<JsonArray>());
+    _mariusAccelResetOnRelease =
+        strcmp(doc["accel_on_release"] | "hold", "reset") == 0;
+    Serial.printf("[Marius] press:%d release:%d cycle:%d accel:%d (on release: %s)\n",
+                  _mariusPressCount, _mariusReleaseCount, _mariusPressCycleCount,
+                  _mariusAccelMapCount, _mariusAccelResetOnRelease ? "reset" : "hold");
 
     _mariusConfigured = true;
     _mariusActive     = true;
@@ -575,47 +777,68 @@ void mariusUpdate() {
         _mariusMtimeLastMs = now;
         File fChk = SD.open("/marius.json");
         if (fChk) {
-            uint32_t mtime = (uint32_t)fChk.getLastWrite();
+            uint32_t sz = (uint32_t)fChk.size();
             fChk.close();
-            if (mtime != _mariusJsonMtime) {
+            if (sz != _mariusJsonSize) {
                 Serial.println("[Marius] /marius.json updated — reloading");
                 mariusLoad();
             }
         }
     }
 
-    // ── Dispatch pending event (written by BLE task, read here) ──────
-    if (_mariusEventPending) {
-        _mariusEventPending = false;
-        char line[64];
-        strncpy(line, _mariusEventLine, sizeof(line) - 1);
-        line[sizeof(line) - 1] = '\0';
-
-        if (strcmp(line, "btn/press") == 0) {
-            Serial.println("[Marius] PRESS");
-            strncpy(_mariusLastEvent, "PRESS", sizeof(_mariusLastEvent) - 1);
-            mariusFireActions(MARIUS_EVENT_PRESS);
-        } else if (strcmp(line, "btn/release") == 0) {
-            Serial.println("[Marius] RELEASE");
-            strncpy(_mariusLastEvent, "RELEASE", sizeof(_mariusLastEvent) - 1);
-            mariusFireActions(MARIUS_EVENT_RELEASE);
-        } else if (strncmp(line, "accel ", 6) == 0) {
-            // Phase 5: parse floats and dispatch accel actions
-            Serial.printf("[Marius] accel: %s\n", line + 6);
-        } else {
-            Serial.printf("[Marius] unknown line: %s\n", line);
+    // ── Dispatch pending events (written by BLE task, read here) ─────
+    // Each event type has its own flag so press+release in the same
+    // BLE packet are both processed rather than one overwriting the other.
+    if (_mariusPressEventPending) {
+        _mariusPressEventPending = false;
+        Serial.println("[Marius] PRESS");
+        strncpy(_mariusLastEvent, "PRESS", sizeof(_mariusLastEvent) - 1);
+        mariusFireActions(MARIUS_EVENT_PRESS);
+    }
+    if (_mariusReleaseEventPending) {
+        _mariusReleaseEventPending = false;
+        Serial.println("[Marius] RELEASE");
+        strncpy(_mariusLastEvent, "RELEASE", sizeof(_mariusLastEvent) - 1);
+        mariusFireActions(MARIUS_EVENT_RELEASE);
+        _mariusAccelRelease();
+    }
+    if (_mariusSleepEventPending) {
+        _mariusSleepEventPending = false;
+        // Puck is about to sleep — disconnect now so we are already scanning
+        // when the user wakes it, rather than waiting for supervision timeout
+        Serial.println("[Marius] Puck sleeping — restarting scan");
+        _mariusState = MARIUS_SCANNING;
+        if (_mariusClient && _mariusClient->isConnected()) {
+            _mariusClient->disconnect();
         }
+        NimBLEDevice::getScan()->start(0);
+    }
+    if (_mariusAccelEventPending) {
+        char accel[64];
+        strncpy(accel, _mariusAccelLine, sizeof(accel) - 1);
+        accel[sizeof(accel) - 1] = '\0';
+        _mariusAccelEventPending = false;
+        _mariusHandleAccel(accel + 6);
     }
 
     // ── Display update on state or event change ───────────────────────
     {
-        static uint8_t prevDisplayState = 255;
-        static char    prevEvent[16]    = {0};
+        static uint8_t  prevDisplayState = 255;
+        static char     prevEvent[16]    = {0};
+        static uint32_t lastFxDrawMs     = 0;
+        static bool     fxPending        = true;
+        char fxLine[40];
+        if (fxSummary(fxLine, sizeof(fxLine))) fxPending = true;
         uint8_t ds = _mariusActive ? (uint8_t)_mariusState : MARIUS_DISPLAY_REVERTED;
-        if (ds != prevDisplayState || strcmp(_mariusLastEvent, prevEvent) != 0) {
+        // FX values change at up to 12.5 Hz; cap TFT redraws at 5 Hz so SPI
+        // display traffic never competes with the VS1053 feed.
+        bool fxDue = fxPending && (millis() - lastFxDrawMs) > 200;
+        if (ds != prevDisplayState || strcmp(_mariusLastEvent, prevEvent) != 0 || fxDue) {
             prevDisplayState = ds;
             strncpy(prevEvent, _mariusLastEvent, sizeof(prevEvent) - 1);
-            displayMariusUpdate(ds, _mariusPuckName, _mariusLastEvent);
+            lastFxDrawMs = millis();
+            fxPending    = false;
+            displayMariusUpdate(ds, _mariusPuckName, _mariusLastEvent, fxLine);
         }
     }
 

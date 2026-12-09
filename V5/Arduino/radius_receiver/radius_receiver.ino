@@ -22,6 +22,7 @@
 #include "buttons.h"
 #endif
 #include "audio.h"
+#include "fx.h"           // VS1053 hardware FX (pan/level/bass/treble/EarSpeaker/LFOs)
 #include "battery.h"
 #include "cues.h"
 #include "ftp.h"
@@ -1102,6 +1103,15 @@ void handleScreenCycle() {
     case 3:
       displayFtpStatus(ftpIsRunning(), WiFi.localIP(), sdFileCount());
       break;
+#ifdef MARIUS_ENABLED
+    case NUM_INFO_SCREENS: {  // Marius BLE + FX (only reachable when configured)
+      char fxLine[40];
+      fxSummary(fxLine, sizeof(fxLine));
+      uint8_t ds = mariusIsActive() ? (uint8_t)mariusGetState() : MARIUS_DISPLAY_REVERTED;
+      displayMariusStatus(ds, mariusPuckName(), mariusLastEvent(), fxLine);
+      break;
+    }
+#endif
     default:
       break;
   }
@@ -1123,9 +1133,32 @@ void handleD1Press() {
       }
       displayFtpStatus(ftpIsRunning(), WiFi.localIP(), sdFileCount());
       break;
+#ifdef MARIUS_ENABLED
+    case NUM_INFO_SCREENS:  // Marius screen — D1 simulates PRESS
+      mariusSimulateEvent(MARIUS_EVENT_PRESS);
+      break;
+#endif
     default:
       break;
   }
+}
+
+void handleD1Release() {
+#ifdef MARIUS_ENABLED
+  if (infoScreenIndex == NUM_INFO_SCREENS)  // Marius screen — D1 release simulates RELEASE
+    mariusSimulateEvent(MARIUS_EVENT_RELEASE);
+#endif
+}
+
+void handleD2Press() {
+#ifdef MARIUS_ENABLED
+  if (infoScreenIndex == NUM_INFO_SCREENS) {  // Marius screen — D2 turns BLE off for this session
+    if (mariusIsActive()) mariusRevert();
+    char fxLine[40];
+    fxSummary(fxLine, sizeof(fxLine));
+    displayMariusStatus(MARIUS_DISPLAY_REVERTED, mariusPuckName(), mariusLastEvent(), fxLine);
+  }
+#endif
 }
 #endif  // RADIUS_HAS_BUTTONS
 
@@ -1162,6 +1195,7 @@ void setup() {
   Serial.print("Setup lane listening on port ");     Serial.println(portSetup);
 
   audioInit();
+  fxInit();      // installs audio.h volume/reset hooks — call right after audioInit()
   cuesLoad();
   ftpInit(SD);
 
@@ -1201,6 +1235,8 @@ void loop() {
   // Refill the VS1053 FIFO right after Marius — BLE housekeeping can take
   // long enough that waiting for the next full loop pass risks a dropout.
   audioUpdate();
+  fxUpdate();        // FX smoothing/LFO + deferred SCI writes (≤ 1 write / 20 ms)
+  fxSerialPoll();    // bench console: "fx pan -50", "fx reset", "fx show"
 
   {
     static bool wasAudioActive = false;
@@ -1276,6 +1312,8 @@ void loop() {
   buttonsPoll();
   if (btnScreenCycle) { btnScreenCycle = false; handleScreenCycle(); }
   if (btnD1)          { btnD1 = false; handleD1Press(); }
+  if (btnD1Release)   { btnD1Release = false; handleD1Release(); }
+  if (btnD2)          { btnD2 = false; handleD2Press(); }
 #endif
 
   // Telemetry is event-driven now: 0x8302 ArtAudioStatus fires on every playback

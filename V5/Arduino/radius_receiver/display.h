@@ -8,6 +8,7 @@
  *   1 — Error / system
  *   2 — Audio status
  *   3 — FTP status
+ *   4 — Marius BLE + hardware FX (shown only when mariusIsConfigured())
  */
 
 #ifndef DISPLAY_H
@@ -15,6 +16,15 @@
 
 #include <WiFi.h>
 #include "config.h"
+
+// State values passed to displayMariusStatus/Update.
+// Mirrors MariusState enum (defined in marius.h) — use uint8_t to avoid
+// a circular header dependency between display.h and marius.h.
+#define MARIUS_DISPLAY_IDLE       0
+#define MARIUS_DISPLAY_SCANNING   1
+#define MARIUS_DISPLAY_CONNECTING 2
+#define MARIUS_DISPLAY_CONNECTED  3
+#define MARIUS_DISPLAY_REVERTED   4
 
 // =====================================================================
 //  NO_DISPLAY stubs — headless builds (HUZZAH32, no TFT)
@@ -36,8 +46,8 @@ inline void displayError(const char*, const char*)               {}
 inline void displayAudioStatus(const char*, uint8_t, bool)       {}
 inline void displayFtpStatus(bool, IPAddress, uint16_t)          {}
 inline void displayUpdateFooter(float, IPAddress = IPAddress(0,0,0,0)) {}
-#define MARIUS_DISPLAY_REVERTED 255
-inline void displayMariusUpdate(uint8_t, const char*, const char*) {}
+inline void displayMariusStatus(uint8_t, const char*, const char*, const char*) {}
+inline void displayMariusUpdate(uint8_t, const char*, const char*, const char*) {}
 
 #else  // full TFT implementation below
 
@@ -58,7 +68,8 @@ enum ScreenMode {
   SCREEN_CONNECTION = 1,
   SCREEN_ERROR      = 2,
   SCREEN_AUDIO      = 3,
-  SCREEN_FTP        = 4
+  SCREEN_FTP        = 4,
+  SCREEN_MARIUS     = 5
 };
 
 #define NUM_INFO_SCREENS 4
@@ -373,12 +384,106 @@ void displayUpdateFooter(float pktRate, IPAddress sourceIP = IPAddress(0,0,0,0))
   if (pktRate > 0) tft.print(pktRate, 1); else tft.print("--");
 }
 
-#define MARIUS_DISPLAY_REVERTED 255
+// =====================================================================
+//  Marius BLE + FX screen (screen index NUM_INFO_SCREENS)
+//  state: MARIUS_DISPLAY_* constant; puckName / lastEvent from marius.h;
+//  fxLine: fxSummary() from fx.h
+// =====================================================================
+static uint16_t _mariusStateColor(uint8_t state) {
+  switch (state) {
+    case MARIUS_DISPLAY_CONNECTED:  return ST77XX_CYAN;
+    case MARIUS_DISPLAY_SCANNING:   return ST77XX_YELLOW;
+    case MARIUS_DISPLAY_CONNECTING: return 0xFD60;  // orange
+    case MARIUS_DISPLAY_REVERTED:   return 0x4208;  // dim grey
+    default:                        return 0x7BEF;  // light grey
+  }
+}
 
-void displayMariusUpdate(uint8_t state, const char* puckName, const char* lastEvent) {
-  (void)state;
-  (void)puckName;
-  (void)lastEvent;
+static const char* _mariusStateLabel(uint8_t state) {
+  switch (state) {
+    case MARIUS_DISPLAY_CONNECTED:  return "CONNECTED";
+    case MARIUS_DISPLAY_SCANNING:   return "Scanning...";
+    case MARIUS_DISPLAY_CONNECTING: return "Connecting...";
+    case MARIUS_DISPLAY_REVERTED:   return "Reverted";
+    default:                        return "Idle";
+  }
+}
+
+static void _mariusDrawDynamic(uint8_t state, const char* puckName,
+                               const char* lastEvent, const char* fxLine) {
+  // Puck line
+  tft.fillRect(4, 22, 236, 8, ST77XX_BLACK);
+  tft.setCursor(4, 22);
+  tft.setTextSize(1);
+  tft.setTextColor(0x7BEF);
+  tft.print("Puck: ");
+  tft.setTextColor(ST77XX_WHITE);
+  char truncPuck[21];
+  strncpy(truncPuck, puckName && puckName[0] ? puckName : "-", 20);
+  truncPuck[20] = '\0';
+  tft.print(truncPuck);
+
+  // State badge
+  tft.fillRect(4, 36, 236, 16, ST77XX_BLACK);
+  tft.setCursor(4, 36);
+  tft.setTextSize(2);
+  tft.setTextColor(_mariusStateColor(state));
+  tft.print(_mariusStateLabel(state));
+  tft.drawFastHLine(0, 14, 240, _mariusStateColor(state));
+
+  // Last event
+  tft.fillRect(4, 58, 236, 16, ST77XX_BLACK);
+  tft.setCursor(4, 62);
+  tft.setTextSize(1);
+  tft.setTextColor(0x7BEF);
+  tft.print("Last: ");
+  tft.setCursor(40, 58);
+  tft.setTextSize(2);
+  const char* ev = (lastEvent && lastEvent[0]) ? lastEvent : "-";
+  tft.setTextColor(strcmp(ev, "PRESS") == 0 ? ST77XX_GREEN :
+                   strcmp(ev, "RELEASE") == 0 ? ST77XX_YELLOW : 0x7BEF);
+  tft.print(ev);
+
+  // FX line
+  tft.fillRect(4, 82, 236, 10, ST77XX_BLACK);
+  tft.setCursor(4, 84);
+  tft.setTextSize(1);
+  tft.setTextColor(0x7BEF);
+  tft.print("FX ");
+  tft.setTextColor(ST77XX_CYAN);
+  tft.print(fxLine && fxLine[0] ? fxLine : "-");
+}
+
+void displayMariusStatus(uint8_t state, const char* puckName,
+                         const char* lastEvent, const char* fxLine) {
+  currentScreen = SCREEN_MARIUS;
+  tft.fillScreen(ST77XX_BLACK);
+
+  tft.setCursor(4, 4);
+  tft.setTextSize(1);
+  tft.setTextColor(ST77XX_WHITE);
+  tft.print(headerName());
+  tft.print(" | Marius");
+
+  _mariusDrawDynamic(state, puckName, lastEvent, fxLine);
+
+  tft.drawFastHLine(0, 100, 240, 0x4208);
+  tft.setCursor(4, 106);
+  tft.setTextSize(1);
+  if (state == MARIUS_DISPLAY_REVERTED) {
+    tft.setTextColor(0x7BEF);
+    tft.print("BLE off - reboot to restore");
+  } else {
+    tft.setTextColor(ST77XX_YELLOW);
+    tft.print("D1: sim press  D2: BLE off");
+  }
+}
+
+// Partial update — only redraws the dynamic regions.
+void displayMariusUpdate(uint8_t state, const char* puckName,
+                         const char* lastEvent, const char* fxLine) {
+  if (currentScreen != SCREEN_MARIUS) return;
+  _mariusDrawDynamic(state, puckName, lastEvent, fxLine);
 }
 
 #endif // NO_DISPLAY

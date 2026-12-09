@@ -7,7 +7,7 @@ Single-file reference for both receiver firmwares. Read directly from source, no
 | **Primus source** | `V5/Arduino/primusV3_receiver/` — `primusV3_receiver.ino`, `config.h`, `receive_mode.h`, `management_protocol.h`, `display.h`, `buttons.h`, `battery.h` |
 | **Primus firmware** | `PrimusV3.6` v3.14.2 · NVS namespace `primus35` |
 | **Radius source** | `V5/Arduino/radius_receiver/` — `radius_receiver.ino`, `config.h`, `audio.h`, `battery.h`, `cues.h`, `ftp.h`, `marius.h`, `build_opt.h` |
-| **Radius firmware** | v4.20 · NVS namespace `artnet` |
+| **Radius firmware** | v4.21 · NVS namespace `artnet` |
 
 > ⚠️ markers flag behaviour that differs from the design docs, or that surprises. They are the rows worth reading twice.
 
@@ -201,6 +201,18 @@ audibly slow. Explicit stops and mid-play switches now run
 invalidate. Costs ~100 ms, only on an explicit switch or stop — never in the
 streaming path; natural track end consumes the stream fully and needs none
 of it.
+
+**Full reset, analog-powerdown guard, hardware FX (firmware 4.21):**
+`_cancelPlayback()` uses the library's full `reset()` instead of a bare
+`softReset()` (a soft reset drops SCI_CLOCKF to 1.0x and decodes silently;
+~300 ms, still only on an explicit switch/stop). All mutes go through
+`_muteChip()` at attenuation 250 — SCI_VOL 254 is the VS1053's analog
+powerdown and can leave output dead until a full reset. Track state telemetry
+is `0x8302` ArtAudioStatus on every state change. New `fx.h` adds VS1053
+hardware effects (level, pan, bass/treble, EarSpeaker, tremolo/autopan LFOs)
+driven by Marius actions and accelerometer mappings, plus a serial `fx`
+console; every SCI write is DREQ-gated and re-applied after chip resets. See
+`V5/Arduino/marius/MARIUS_REFERENCE.md`.
 
 ### OSC (UDP 53001)
 

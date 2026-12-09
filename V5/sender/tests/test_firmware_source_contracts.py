@@ -210,5 +210,58 @@ class AudioHeaderContracts(unittest.TestCase):
             )
 
 
+class FxHeaderContracts(unittest.TestCase):
+    """Hardware FX (fx.h) must obey the same VS1053 hazards audio.h does."""
+
+    def setUp(self):
+        self.fx = read_source("fx.h")
+        self.audio = read_source("audio.h")
+        self.ino = read_source("radius_receiver.ino")
+
+    def test_no_analog_powerdown_writes(self):
+        self.assertNotIn("setVolume(254", self.fx)
+        body = function_body(self.fx, "static void _fxWriteVolumeImpl(")
+        self.assertIn("VS1053_MAX_SAFE_ATTENUATION", body)
+
+    def test_every_sci_write_is_dreq_gated(self):
+        # Adafruit sciWrite() does not wait for DREQ; a write while DREQ is
+        # low (after reset/sineTest) can be dropped and corrupt chip state.
+        regs = function_body(self.fx, "static void _fxApplyRegisters(")
+        self.assertLess(regs.index("_fxDreqHigh()"), regs.index("sciWrite("))
+        vol = function_body(self.fx, "static void _fxWriteVolumeImpl(")
+        self.assertLess(vol.index("_fxDreqHigh()"), vol.index("setVolume("))
+
+    def test_reset_hook_writes_nothing(self):
+        # Called right after reset()/sineTest() — DREQ may still be low.
+        body = function_body(self.fx, "static void _fxOnChipReset(")
+        body = body[:body.index("\n}\n") + 3]  # this function only
+        for hazard in ("sciWrite(", "setVolume(", "sciRead("):
+            self.assertNotIn(hazard, body)
+
+    def test_audio_volume_writes_bypass_fx_cache(self):
+        # audio.h mutes behind fx.h's last-written cache; its unmute must be
+        # forced or playback stays silent (4.19 failure class).
+        self.assertIn("_fxWriteVolumeImpl(baseAtten, true)", self.fx)
+
+    def test_fx_never_unmutes_a_muted_chip(self):
+        body = function_body(self.fx, "void fxUpdate(")
+        self.assertIn("_lastAppliedVolume != 255", body)
+
+    def test_earspeaker_keeps_native_spi_mode(self):
+        body = function_body(self.fx, "static void _fxApplyRegisters(")
+        self.assertIn("VS1053_MODE_SM_SDINEW", body)
+
+    def test_audio_resets_notify_fx(self):
+        cancel = function_body(self.audio, "static void _cancelPlayback(")
+        self.assertIn("_audioResetHook", cancel)
+        tone = function_body(self.audio, "void audioTestTone(")
+        self.assertIn("_audioResetHook", tone)
+
+    def test_sketch_wires_fx(self):
+        self.assertIn('#include "fx.h"', self.ino)
+        self.assertRegex(self.ino, r"audioInit\(\);\s*\n\s*fxInit\(\);")
+        self.assertIn("fxUpdate();", self.ino)
+
+
 if __name__ == "__main__":
     unittest.main()
