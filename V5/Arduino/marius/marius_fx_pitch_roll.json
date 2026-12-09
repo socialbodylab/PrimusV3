@@ -2,7 +2,13 @@
   "puck_name": "Puck.js d8c8",
   "accel_on_release": "reset",
   "actions": {
-    "press":   [ { "type": "audio_play", "file": "fx_loop2.wav", "volume": 80, "loop": true } ],
+    "press_cycle": [
+      { "type": "audio_play", "file": "fx_loop2.wav", "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_woo.wav",   "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_robot.wav", "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_prox.wav",  "volume": 80, "loop": true },
+      { "type": "audio_play", "file": "fx_music.wav", "volume": 80, "loop": true }
+    ],
     "release": [ { "type": "audio_stop" } ],
     "accel": [
       { "type": "fx", "source": "pitch",    "param": "pitch",         "in": [-60, 0, 25], "out": [-24, 0, 6] },
