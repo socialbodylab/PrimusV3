@@ -205,6 +205,10 @@ the ESP32. There is no reverb, delay or pitch shift on this hardware.
 | `bass` | 0–15 | 0 | Bass enhancement, dB (SCI_BASS) |
 | `bass_freq` | 2–15 | 10 | Bass corner, ×10 Hz (20–150 Hz) |
 | `tone` | -100–100 | 0 | One-knob dark ↔ light: -100 = treble -12 dB above 1 kHz + bass +10 dB; +100 = treble +10.5 dB above 3 kHz. Overrides `treble`/`bass` while ≠ 0 |
+| `speed` | 0.25–2.0 | 1.0 | Varispeed: speed **and** pitch together, tape-style (SCI_AUDATA sample rate) |
+| `pitch` | -24–12 | 0 | Same mechanism in semitones; multiplies with `speed` |
+| `vibrato_depth` | 0–100 | 0 | Cents of LFO on the playback rate |
+| `vibrato_rate` | 0.1–20 | 5 | Hz |
 | `earspeaker` | 0–3 | 0 | EarSpeaker spatial widening (headphones; not used in the examples) |
 | `tremolo_depth` | 0–100 | 0 | LFO on level, in dB: 100 = 60 dB dip (≈ silence at the trough) |
 | `tremolo_rate` | 0.1–40 | 4 | Hz |
@@ -217,6 +221,9 @@ Things to know:
 - `level`, `pan` and the LFOs run on the device at 200 Hz, and `level`/`pan` are smoothed, so
   12.5 Hz accel data does not step audibly. `tone`/`treble`/`bass`/`earspeaker` are 4-bit chip
   registers, so slow sweeps move in small steps.
+- Varispeed limits: the rate register is 16-bit, so the top is 65534 Hz (about +6.9 semitones
+  on 44.1 kHz files); slower has no practical limit. Faster playback reads the SD card faster,
+  so listen for dropouts above ~1.3×. Pitch and speed cannot be separated on this chip.
 - VS1053 bass can only boost (no cut); "darker" comes from cutting treble with a low corner.
 - Overdrive: volume 100 + `bass 15` + `treble 7` clips the chip — crude, but it is distortion.
 - Mono files: `pan` and `autopan` still work (they set each channel's level), but

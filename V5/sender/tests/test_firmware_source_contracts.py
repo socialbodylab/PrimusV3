@@ -242,6 +242,14 @@ class FxHeaderContracts(unittest.TestCase):
         reset = reset[:reset.index("\n}\n") + 3]
         self.assertIn("_fxSciHoldUntil = millis() + FX_SCI_SETTLE_MS", reset)
 
+    def test_varispeed_is_settle_gated_and_clamped(self):
+        body = function_body(self.fx, "static void _fxApplyRate(")
+        body = body[:body.index("\n}\n") + 3]
+        self.assertLess(body.index("_fxSciReady()"), body.index("sciWrite("))
+        self.assertIn("FX_RATE_MAX_HZ", body)   # SCI_AUDATA is 16-bit
+        self.assertIn("& 0xFFFEUL) | ch", body)  # keep the stereo flag bit
+        self.assertIn("#define FX_RATE_MAX_HZ   65534UL", self.fx)
+
     def test_reset_hook_writes_nothing(self):
         # Called right after reset()/sineTest() — DREQ may still be low.
         body = function_body(self.fx, "static void _fxOnChipReset(")

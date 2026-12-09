@@ -15,6 +15,16 @@
  *   earspeaker   0–3       SCI_MODE EarSpeaker spatial processing (off..max)
  *   tone         -100–100  macro: dark (treble cut @1 kHz + bass) .. light
  *                          (treble boost @3 kHz); overrides treble/bass when ≠ 0
+ *   speed        0.25–2.0  varispeed multiplier (speed AND pitch, tape-style)
+ *   pitch        -24–12    same mechanism in semitones (multiplies with speed)
+ *   vibrato_depth 0–100    cents of LFO on the playback rate
+ *   vibrato_rate  0.1–20   Hz
+ *
+ * Varispeed writes SCI_AUDATA (current sample rate; bit 0 = stereo). The chip
+ * re-reads the rate from the WAV header on every track start/loop restart, so
+ * fxUpdate() reads it back every FX_RATE_CHECK_MS and re-applies. The register
+ * is 16-bit, so the top rate is 65534 Hz (≈ +6.9 semitones on 44.1 kHz audio).
+ * Faster playback also consumes SD data faster — watch for dropouts at >1.3×.
  *   tremolo_depth 0–100    LFO on level (computed here, written as SCI_VOL)
  *   tremolo_rate  0.1–40   Hz
  *   autopan_depth 0–100    LFO on pan
@@ -72,7 +82,8 @@
 enum FxParam : uint8_t {
   FX_LEVEL = 0, FX_PAN, FX_TREBLE, FX_TREBLE_FREQ, FX_BASS, FX_BASS_FREQ,
   FX_EARSPEAKER, FX_TREMOLO_DEPTH, FX_TREMOLO_RATE, FX_AUTOPAN_DEPTH,
-  FX_AUTOPAN_RATE, FX_TONE, FX_PARAM_COUNT, FX_PARAM_INVALID = 255
+  FX_AUTOPAN_RATE, FX_TONE, FX_SPEED, FX_PITCH, FX_VIBRATO_DEPTH,
+  FX_VIBRATO_RATE, FX_PARAM_COUNT, FX_PARAM_INVALID = 255
 };
 
 struct FxParamInfo { const char* name; float minV; float maxV; float neutral; };
@@ -90,7 +101,16 @@ static const FxParamInfo FX_PARAMS[FX_PARAM_COUNT] = {
   { "autopan_depth",  0.0f, 100.0f,   0.0f },
   { "autopan_rate",   0.1f,  40.0f,   0.5f },
   { "tone",        -100.0f, 100.0f,   0.0f },
+  { "speed",          0.25f,   2.0f,   1.0f },
+  { "pitch",        -24.0f,  12.0f,   0.0f },
+  { "vibrato_depth",  0.0f, 100.0f,   0.0f },
+  { "vibrato_rate",   0.1f,  20.0f,   5.0f },
 };
+
+// Varispeed limits (SCI_AUDATA is 16-bit; bit 0 is the stereo flag).
+#define FX_RATE_MIN_HZ   4000UL
+#define FX_RATE_MAX_HZ   65534UL
+#define FX_RATE_CHECK_MS 100
 
 static float    _fxTarget[FX_PARAM_COUNT];   // requested values
 static float    _fxValue[FX_PARAM_COUNT];    // smoothed values actually applied
@@ -111,6 +131,11 @@ static uint32_t _fxSciHoldUntil = 0;     // millis() before which SCI needs DREQ
 static uint32_t _fxStatVolWrites = 0;
 static uint32_t _fxStatVolDeferred = 0;
 static uint32_t _fxStatRegWrites = 0;
+static uint32_t _fxStatRateWrites = 0;
+static float    _fxVibPhase = 0.0f;
+static uint16_t _fxRateLastWritten = 0;   // 0 = unknown → read back first
+static bool     _fxRateManaged = false;   // we have moved the rate off the header value
+static uint32_t _fxRateLastCheckMs = 0;
 
 static bool _fxIsContinuous(uint8_t p) {
   return p == FX_LEVEL || p == FX_PAN;
@@ -228,6 +253,7 @@ static void _fxOnChipReset() {
   _fxLastR    = 0xFF;
   _fxRegsDirty = true;
   _fxVolDirty  = true;
+  _fxRateLastWritten = 0;   // chip took the rate from the header again
   _fxSciHoldUntil = millis() + FX_SCI_SETTLE_MS;
 }
 
@@ -279,6 +305,45 @@ static void _fxApplyRegisters() {
   _fxRegsDirty = false;
 }
 
+static float _fxRateFactor() {
+  float f = _fxValue[FX_SPEED] * powf(2.0f, _fxValue[FX_PITCH] / 12.0f);
+  if (_fxValue[FX_VIBRATO_DEPTH] > 0.0f) {
+    f *= powf(2.0f, (_fxValue[FX_VIBRATO_DEPTH] / 1200.0f) * sinf(_fxVibPhase));
+  }
+  return f;
+}
+
+// Varispeed: keep SCI_AUDATA at header_rate × factor while playing.
+static void _fxApplyRate(uint32_t now) {
+  if (!_musicMaker.playingMusic) return;            // nothing streaming (or paused)
+  float f = _fxRateFactor();
+  bool want = fabsf(f - 1.0f) > 0.0005f;
+  if (!want && !_fxRateManaged) return;              // untouched — leave header rate
+  if (!_fxSciReady()) return;
+
+  uint16_t cur = 0;
+  bool haveCur = false;
+  if (_fxRateLastWritten == 0 || (uint32_t)(now - _fxRateLastCheckMs) >= FX_RATE_CHECK_MS) {
+    _fxRateLastCheckMs = now;
+    cur = _musicMaker.sciRead(VS1053_REG_AUDATA);
+    haveCur = true;
+    // A track start / loop restart reloaded the header rate behind us.
+    if (cur != _fxRateLastWritten) _fxRateLastWritten = 0;
+  }
+  uint16_t ch = haveCur ? (cur & 0x0001) : (_fxRateLastWritten & 0x0001);
+  uint32_t base = _audioSampleRate ? _audioSampleRate : 44100UL;
+  uint32_t rate = (uint32_t)((float)base * f + 0.5f);
+  if (rate < FX_RATE_MIN_HZ) rate = FX_RATE_MIN_HZ;
+  if (rate > FX_RATE_MAX_HZ) rate = FX_RATE_MAX_HZ;
+  uint16_t desired = (uint16_t)((rate & 0xFFFEUL) | ch);
+  if (desired != _fxRateLastWritten) {
+    _musicMaker.sciWrite(VS1053_REG_AUDATA, desired);
+    _fxRateLastWritten = desired;
+    _fxStatRateWrites++;
+  }
+  _fxRateManaged = want;   // once back at 1.0 and written, stop managing
+}
+
 static bool _fxLfoActive() {
   return _fxValue[FX_TREMOLO_DEPTH] > 0.0f || _fxValue[FX_AUTOPAN_DEPTH] > 0.0f;
 }
@@ -318,6 +383,14 @@ void fxUpdate() {
   _fxValue[FX_TREMOLO_RATE]  = _fxTarget[FX_TREMOLO_RATE];
   _fxValue[FX_AUTOPAN_DEPTH] = _fxTarget[FX_AUTOPAN_DEPTH];
   _fxValue[FX_AUTOPAN_RATE]  = _fxTarget[FX_AUTOPAN_RATE];
+  _fxValue[FX_SPEED]         = _fxTarget[FX_SPEED];
+  _fxValue[FX_PITCH]         = _fxTarget[FX_PITCH];
+  _fxValue[FX_VIBRATO_DEPTH] = _fxTarget[FX_VIBRATO_DEPTH];
+  _fxValue[FX_VIBRATO_RATE]  = _fxTarget[FX_VIBRATO_RATE];
+  if (_fxValue[FX_VIBRATO_DEPTH] > 0.0f) {
+    _fxVibPhase += 2.0f * (float)M_PI * _fxValue[FX_VIBRATO_RATE] * dt;
+    if (_fxVibPhase > 2.0f * (float)M_PI) _fxVibPhase -= 2.0f * (float)M_PI;
+  }
 
   if (_fxLfoActive()) {
     _fxTremPhase += 2.0f * (float)M_PI * _fxValue[FX_TREMOLO_RATE] * dt;
@@ -328,6 +401,7 @@ void fxUpdate() {
   }
 
   if (_fxRegsDirty) _fxApplyRegisters();
+  _fxApplyRate(now);
 
   // Re-split the master volume — but never unmute a chip audio.h muted.
   if (_fxVolDirty && audioIsPlaying() && _lastAppliedVolume != 255) {
@@ -339,12 +413,12 @@ void fxUpdate() {
 // Short status line for the TFT / serial, e.g. "P-40 L80 T+3 B10 E2 tr50".
 // Returns true if it changed since the last call.
 bool fxSummary(char* out, size_t len) {
-  snprintf(out, len, "P%+d L%d Tn%+d T%+d B%d tr%d ap%d",
+  float sp = _fxTarget[FX_SPEED] * powf(2.0f, _fxTarget[FX_PITCH] / 12.0f);
+  snprintf(out, len, "P%+d L%d Tn%+d sp%d%% tr%d ap%d",
            (int)lroundf(_fxTarget[FX_PAN]),
            (int)lroundf(_fxTarget[FX_LEVEL]),
            (int)lroundf(_fxTarget[FX_TONE]),
-           (int)lroundf(_fxTarget[FX_TREBLE]),
-           (int)lroundf(_fxTarget[FX_BASS]),
+           (int)lroundf(sp * 100.0f),
            (int)lroundf(_fxTarget[FX_TREMOLO_DEPTH]),
            (int)lroundf(_fxTarget[FX_AUTOPAN_DEPTH]));
   bool changed = _fxSummaryChanged;
@@ -353,9 +427,22 @@ bool fxSummary(char* out, size_t len) {
 }
 
 void fxPrint() {
-  Serial.printf("[FX] chip writes: vol=%lu deferred=%lu regs=%lu\n",
+  Serial.printf("[FX] chip writes: vol=%lu deferred=%lu regs=%lu rate=%lu\n",
                 (unsigned long)_fxStatVolWrites, (unsigned long)_fxStatVolDeferred,
-                (unsigned long)_fxStatRegWrites);
+                (unsigned long)_fxStatRegWrites, (unsigned long)_fxStatRateWrites);
+  if (_audioHwReady) {
+    // Read back what the chip actually holds (diagnostics for EQ/varispeed).
+    uint16_t mode = _musicMaker.sciRead(VS1053_REG_MODE);
+    uint16_t bass = _musicMaker.sciRead(VS1053_REG_BASS);
+    uint16_t clk  = _musicMaker.sciRead(VS1053_REG_CLOCKF);
+    uint16_t aud  = _musicMaker.sciRead(VS1053_REG_AUDATA);
+    uint16_t vol  = _musicMaker.sciRead(VS1053_REG_VOLUME);
+    Serial.printf("[FX] chip regs: MODE=0x%04X BASS=0x%04X (expect 0x%04X) CLOCKF=0x%04X\n",
+                  mode, bass, _fxBassRegister(), clk);
+    Serial.printf("[FX] chip regs: AUDATA=0x%04X (%u Hz, %s) header=%lu Hz VOL L=%u R=%u\n",
+                  aud, (unsigned)(aud & 0xFFFE), (aud & 1) ? "stereo" : "mono",
+                  (unsigned long)_audioSampleRate, (unsigned)(vol >> 8), (unsigned)(vol & 0xFF));
+  }
   Serial.println("[FX] current values:");
   for (uint8_t i = 0; i < FX_PARAM_COUNT; i++) {
     Serial.printf("[FX]   %-14s %7.2f  (%g..%g)\n", FX_PARAMS[i].name,
