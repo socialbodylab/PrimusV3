@@ -4,7 +4,9 @@ A 3D-printed bodypack for the Primus V3 carrier board, its Feather, and four AA 
 
 It is made to slide into a standard mic pouch: a pocket closed on three sides. The LED jacks, the Feather's USB and the outside antenna are all on the top edge, and nothing sticks out at the sides.
 
-There are two versions. The cover and the case differ; the door, clip and USB cover are the same.
+This page starts with the two AA versions that are being test-printed. Two more, with the **USB power socket moved to the top**, are in [USB power on top](#usb-power-on-top).
+
+The first two versions: the cover and the case differ; the door, clip and USB cover are the same.
 
 | | Antenna inside | Antenna outside, on top |
 |---|---|---|
@@ -23,7 +25,102 @@ Nothing here has been printed yet, and no radio range has been measured. Have so
 ![Antenna outside](assembled_antenna_outside.png)
 ![Battery door open](battery_door_open.png)
 
+## USB power on top
+
+The carrier board stays exactly as it is. Its own USB-C socket (J1) at the bottom is awkward, so both versions below add a second USB-C socket on the top edge and wire it to the **battery plug, J5**. J1 stays as a spare.
+
+| | Slim pack, no batteries | AA pack, USB on top |
+|---|---|---|
+| Editable design (private) | [Primus V3 slim pack, USB power](https://claude.ai/artifact/EA9p7ykMm52dtwq5MMh5g6) | [Primus V3 AA pack, USB on top](https://claude.ai/artifact/D5w6kefZhmHXycmgZGnKYF) |
+| Power | Any 5 V USB pack, 2 A or more | 4 AA, or a USB pack |
+| W × H × D (mm) | **64.4 × 73.7 × 24.8** | 64.4 × 89.5 × 37.6 |
+| Belt clip | None. It is a pouch pack | Same as before |
+| PETG plate, antenna inside | `primus_v3_slim_usb_P2S-plate-1-petg.3mf` (34 g) | `primus_v3_aa_usb_P2S-plate-1-petg.3mf` (58 g plus supports) |
+| TPU plate | `primus_v3_slim_usb_P2S-plate-2-tpu.3mf` | `primus_v3_aa_usb_P2S-plate-2-tpu.3mf` |
+| Back or case on its own | `stl/slim_back.stl` | `stl/case_usb.stl` and `stl/usb_lid.stl` |
+| For the antenna on top | `stl/slim_back_external.stl` + `stl/cover_external.stl` | `stl/case_external_usb.stl` + `stl/usb_lid.stl` + `stl/cover_external.stl` |
+| Test piece, print first | `stl/test_slim_socket.stl` | `stl/test_usb_top.stl` + `stl/usb_lid.stl` |
+
+The covers, door, clip and Feather USB cover are the same as in the first two versions, so parts already printed can be reused. The antenna-on-top backs were checked as single parts, not in a full assembly. They have not been stress tested.
+
+![Slim pack](assembled_slim_usb.png)
+![AA pack, USB on top](assembled_aa_usb.png)
+
+### Why not a right-angle cable into J1
+
+They exist, but none found fits well inside the pack.
+
+| Option | Price | Fit |
+|---|---|---|
+| [DataPro 1678R](https://www.datapro.net/products/panel-mount-usb-c-extension-cable-right-angle.html), right-angle plug to panel socket, 6 in or 1 ft | $20.45 / $20.95 | Best cable found. Rated for up to 100 W. The plug's body hangs about 18 mm below J1 (judged from the photo) and the cable is stiff |
+| [USBFever](https://www.usbfever.com/superp-short-panel-mount-usb-c-female-to-usb-male-jumper-extender-cable), 0.3 m, choice of angled plugs | $7.99 | Same problem, and fewer facts given |
+| [Adafruit 6153](https://www.adafruit.com/product/6153), round socket on wires | $2.95 | No plug at J1, but it needs a 14 mm nut and 16.5 mm of depth |
+| **[Adafruit 4090](https://www.adafruit.com/product/4090), small socket board (chosen)** | $2.95 | 20.3 × 14 × 5 mm, with two screw holes, so the pack takes the push of the plug |
+
+A cable from J1 to the top would have to pass the battery holder, where only 2.6 mm is free at the side. J1 also needs a full USB-C cable with its CC wires, which few short extensions state. Two plain wires to J5 avoid both problems.
+
+### What feeding J5 changes
+
+- J5 takes 2 to 16 V, so 5 V from USB suits it. This was read from the circuit, not measured.
+- **The slide switch now also turns off USB power** from the top socket. It still does not turn off J1.
+- The socket board has the two 5.1 kΩ resistors that ask a USB-C charger for 5 V. It never asks for more than 5 V.
+- Keep the total load to about 1.5 A. Adafruit rates the socket board for 1.5 A, and J5's plug for 2 A.
+- Many power banks shut off at low current. Pick one with an always-on or low-current mode.
+
+### Wiring
+
+**Slim pack:** VBUS, through a 2 A resettable fuse, to J5 pin 1 (+). GND to pin 2.
+
+**AA pack:** two Schottky diodes keep the batteries and USB apart.
+
+```
+AA +    -- 2.5 A fuse --|>|--+
+                             +-- J5 pin 1 (+)
+USB VBUS ---------------|>|--+
+
+AA -  and  USB GND ------------- J5 pin 2
+```
+
+- **Do not leave the diodes out.** Without them, USB would push current into the AA cells, which can make them leak or burst.
+- Use [SB240](https://www.digikey.com/en/products/detail/smc-diode-solutions/SB240/6022609), 2 A 40 V, DO-15. It loses about 0.5 V at 2 A, so the cells run flat a little sooner.
+- The stripe on each diode points to J5. They are also meant to protect the board if the pack is wired backward.
+- With both connected, the higher voltage carries the load. That is fresh AAs at first, so take them out if you want to use only the USB pack.
+- Use wire no thicker than 1.5 mm outside. It runs flat behind the board, clear of the solder points.
+- Check polarity at the plug with a meter before it goes into J5.
+
+### Checks on these two
+
+| Check | Result |
+|---|---|
+| Overlaps, slim pack, with the plug sliding in and out | None, apart from the imported board's own |
+| Overlaps, AA pack, door locked | None, apart from the imported board's own |
+| USB plug body that fits | up to about 13 × 7.8 mm |
+| Supports | None for the slim back or the lid. The AA case needs the same ones as before |
+| 100 N leaning on the slim back, spread over it | Estimated pass, factor 2.1 against 2; bends 0.33 mm |
+| 30 N cable pull at the top socket, sideways | Estimated pass, factor 6.3 against 2 |
+| 30 N cable pull, backward | Estimated pass, factor 2.3 against 2, counting on the battery holder behind that wall |
+| 30 N cable pull, forward | Estimated pass, factor 2.1 against 2; moves 0.5 mm |
+| Door, latch and clip on the new AA case | Same results as in [Checks](#checks) |
+
+The pull tests are on the printed case only. The socket on its little board, its solder and its two screws were not tested. A poor print could break at well under these loads.
+
+### Extra parts
+
+| Qty | Slim pack | AA pack, USB on top |
+|---|---|---|
+| USB-C socket board, Adafruit 4090 | 1 | 1 |
+| M2 × 6 countersunk screws | 2 | 2 |
+| M2 nuts | 2 | |
+| M2 heat-set inserts, 3.5 outside × 3 long | 4 in all | 6 in all |
+| SB240 diode | | 2 |
+| Resettable fuse, 16 V | 2 A hold | 2.5 A hold |
+| JST PHR-2 plug with 24 AWG leads | 1 | 1 |
+
+The slim pack also needs the cover screws, antenna, and short Feather sockets and pins from [Parts to buy](#parts-to-buy), but no holder, rod or M3 parts.
+
 ## Size
+
+These figures are for the first AA versions.
 
 | | W × H × D (mm) | Cells |
 |---|---|---|
@@ -218,4 +315,5 @@ The board's own holes are 2.2 mm, which is why the cover uses M2.
 - [HUSB238 settings](https://done.land/components/power/powersupplies/usb/usbtriggers/husb238/)
 - [Heat-set insert holes](https://medesignlab.me.wisc.edu/?p=162)
 - [C12, LCSC C128462](https://www.lcsc.com/product-detail/C128462.html) and [a sibling part listing 10.5 mm maximum height](https://www.lcsc.com/product-detail/C401726.html)
+- [Adafruit 4090 board files](https://github.com/adafruit/Adafruit-USB-C-Downstream-Breakout), used for its size, holes and resistors
 - [JST-PH rating](https://www.lcsc.com/product-detail/C173752.html)
