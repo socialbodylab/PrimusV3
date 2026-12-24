@@ -2,14 +2,17 @@
 
 A 3D-printed bodypack for the Primus V3 carrier board, its Feather, and four AA cells.
 
-There are two versions. Only the cover differs, so you can swap one for the other later.
+It is made to slide into a standard mic pouch: a pocket closed on three sides. The LED jacks, the Feather's USB and the outside antenna are all on the top edge, and nothing sticks out at the sides.
 
-| | Antenna inside | Antenna outside |
+There are two versions. The cover and the case differ; the door, clip and USB cover are the same.
+
+| | Antenna inside | Antenna outside, on top |
 |---|---|---|
-| Editable design (private) | [Primus V3 bodypack, antenna inside](https://claude.ai/artifact/2PkSc6Ex3Km3rBCqAgFRzj) | [Primus V3 bodypack, antenna outside](https://claude.ai/artifact/JBMVMAYN9JjnmmwMWwwdBw) |
+| Editable design (private) | [Primus V3 bodypack, antenna inside](https://claude.ai/artifact/2PkSc6Ex3Km3rBCqAgFRzj) | [Primus V3 bodypack, antenna on top](https://claude.ai/artifact/JBMVMAYN9JjnmmwMWwwdBw) |
 | PETG plate | `primus_v3_antenna_inside_P2S-plate-1-petg.3mf` | `primus_v3_antenna_outside_P2S-plate-1-petg.3mf` |
 | TPU plate (USB cover) | `primus_v3_antenna_inside_P2S-plate-2-tpu.3mf` | `primus_v3_antenna_outside_P2S-plate-2-tpu.3mf` |
 | Cover on its own | `stl/cover_internal.stl` | `stl/cover_external.stl` |
+| Case on its own | `stl/case.stl` | `stl/case_external.stl` |
 
 - `stl/` and `step/`: each part on its own. STLs are already the right way up for the bed
 - `stl/test_*.stl`: four small test-fit pieces. **Print these first**, with `usb_cover.stl`, which should snap into `test_jacks`
@@ -28,7 +31,11 @@ Nothing here has been printed yet, and no radio range has been measured. Have so
 | Shure ULXD1 | 66 × 86 × 23 | 2 AA |
 | Sennheiser SK 100 G4 | about 64 × 82 × 24 | 2 AA |
 
-Width matches a mic pack and height is 8 to 12 mm shorter. **Depth misses the target by about 14 mm.** That comes from the stack: 14.6 mm for the board, Feather and cover, about 4 mm for solder tails and the deck, 16 mm for the holder, and 3 mm for the gap and door. The USB cover adds 1.8 mm at the top, and the outside antenna sticks out about 20 mm at the side and 4 mm above. Weight is about 182 g with alkaline cells and before the board, which was not weighed.
+Width matches a mic pack and height is 8 to 12 mm shorter. **Depth misses the target by about 14 mm.** That comes from the stack: 14.6 mm for the board, Feather and cover, about 4 mm for solder tails and the deck, 16 mm for the holder, and 3 mm for the gap and door. The USB cover adds 1.8 mm at the top.
+
+The outside version has a horn for the antenna on its top left corner (seen from the front). It is 14.3 mm tall, so that pack is 88 mm tall, or about 119 mm with the antenna. Width and depth stay the same.
+
+Weight is about 182 g with alkaline cells and before the board, which was not weighed.
 
 | Arrangement | W × H × D (mm) |
 |---|---|
@@ -39,6 +46,14 @@ Width matches a mic pack and height is 8 to 12 mm shorter. **Depth misses the ta
 | 2 × 2 block below the board | about 64.4 × 105 × 37 |
 
 Only "below the board" gets the depth under 24 mm, and it makes the pack 139 mm tall. Loose contacts in place of a holder would save only 1.5 to 3 mm.
+
+## In a mic pouch
+
+- **Try the size first.** The pack is about 14 mm deeper than a normal mic pack, so a tight or non-stretch pouch may not take it.
+- Leave the belt clip off. It adds 8.5 mm of depth, and it is held by two screws.
+- The battery switch and the carrier's USB port are at the bottom, so switch the pack on before it goes in. Changing cells also means taking it out.
+- The pouch covers the side vents. Check how warm the pack gets inside it.
+- The inside antenna faces the front of the pouch. Fabric should matter little, but metal thread or foil lining would block it.
 
 ## Battery door
 
@@ -61,25 +76,25 @@ The [Feather 6303](https://www.adafruit.com/product/6303) has a **W.FL** connect
 | **Inside** | KYOCERA AVX 9000352F0-AE20L0100 | 478-9000352F0-AE20L0100-ND | $4.58 | 1,867 | 31 × 30.5 × 0.16 mm sticker, 100 mm cable, plugs straight in. Adafruit suggests it for this Feather |
 | Inside, other choice | Inventek B24P-W | | $7.09 | 0 | 102 mm cable. Due about June 2027 |
 | **Outside, socket** | Adafruit 5444, W.FL to RP-SMA | 1528-5444-ND | $2.95 | 910 | 200 mm cable, 11 mm thread |
-| **Outside, antenna** | Taoglas GW.26.0152, right angle | 931-1064-ND | $10.30 | 1,347 | 28 mm tall. The cover is drawn round this one |
-| Outside, other choice | Microchip RN-SMA-S-RP, straight | 740-1039-ND | $6.95 | 1,130 | 28 mm long, so it would point straight out of the side |
+| **Outside, antenna** | Microchip RN-SMA-S-RP, straight | 740-1039-ND | $6.95 | 1,130 | 28.4 mm long. The horn is drawn round this one |
+| Outside, not suitable | Taoglas GW.26.0152, right angle | 931-1064-ND | $10.30 | 1,347 | Chosen earlier for the side socket. On top it would point sideways |
 
-**Try the inside one first.** It has nothing to snag or lose, and the pack stays the same width. Move to the outside cover if range is poor.
+**Try the inside one first.** It has nothing to snag or lose, and the pack stays 14 mm shorter. Move to the outside version if range is poor.
 
 Test it on a dancer, with four cells in, at the far end of the stage and facing away. These points could spoil the range:
 
 - The inside antenna is made to sit on metal with 5 mm of it past the edge. Here it sits on plastic, about 11 mm in front of the board, so its datasheet figures do not carry over.
-- It lists 3.2 dBi peak gain. The radio module's approval covers up to 2.33 dBi. The Taoglas antenna is about 1 dBi. This matters if the pack is ever sold or needs radio approval.
-- A body absorbs 2.4 GHz. Both antennas sit on the side away from the wearer.
+- It lists 3.2 dBi peak gain. The radio module's approval covers up to 2.33 dBi. The RN-SMA-S-RP lists 0.56 dBi. This matters if the pack is ever sold or needs radio approval.
+- A body absorbs 2.4 GHz. The inside antenna sits on the side away from the wearer. The outside one stands clear of the pouch, but still close to the body.
 - Never run the outside version without its antenna screwed on.
 
 **Inside version.** The antenna sticks in a shallow bed behind the PRIMUS label. Put the cable end toward the outer side wall. The cable leaves the Feather at its lower end, between the two header rows.
 
-**Outside version.** The socket sits in a D-shaped hole in the right side wall (seen from the front), so it should not turn as its nut is tightened. The top edge has no room for it beside the jacks and the USB port. The wall is 2.8 mm thick there. A hard knock on the antenna was not simulated. The spare cable coils beside the Feather.
+**Outside version.** The socket lies in a channel in the back of the horn, with its six-sided part in a pocket so that it should not turn as its nut is tightened. A tab on the case closes the channel. So this version needs its own case as well as its own cover. The horn is on the left because the jack plugs and the Feather's USB fill the rest of the top edge. The cable runs past the inside of the screw post, and the spare coils beside the Feather. Keep the four cover screws tight: the top left one holds the horn steady.
 
 ## Feather USB cover
 
-A soft plug (TPU 95A) for the port at the top, the same in both versions. Its lid laps 1.5 mm over the wall, and a 0.5 mm bead should snap in behind the wall. Lift it with a fingernail at the notched end. It keeps out dust and splashes at best; it is not a waterproof seal. If it is loose or tight, change `squeeze` or `catch` in `usb_cover`.
+A soft plug (TPU 95A) for the port at the top, the same in both versions. Its lid laps 1.5 mm over the wall, and a 0.5 mm bead should snap in behind the wall. Lift it with a fingernail at the notched end, on the jack side. It keeps out dust and splashes at best; it is not a waterproof seal. If it is loose or tight, change `squeeze` or `catch` in `usb_cover`.
 
 The vents in the face are gone as well, to keep more out. The six side vents stay for the power converter. **Check how warm the pack gets on the first long run at full brightness.** These gaps also remain: the slots round the three button keys, the battery switch, the carrier's USB port, and the reset and LED holes.
 
@@ -96,7 +111,8 @@ The vents in the face are gone as well, to keep more out. The six side vents sta
 | Feather USB-C opening | 13.2 × 7.8 mm, centred on the port, so 0.4 mm round the same plug |
 | USB cover to the Feather | 0.55 mm |
 | Inside antenna to the Feather | 2.4 mm |
-| Outside socket to the parts on the board | 1.7 mm |
+| Antenna horn to the USB cover | 0.4 mm |
+| Outside version's cover to the Feather board | 0.30 mm |
 | C12 as ordered (8 × 10.5 mm) to cover | 0.81 mm |
 | Battery plug to cover / case | 0.65 / 1.96 mm |
 | Case floor to solder tails | 0.80 mm at J5, 1.06 mm at the jacks |
@@ -109,7 +125,11 @@ Stress estimates, for typical dry PETG at room temperature:
 |---|---|
 | Latch squeezed to its stop, 3.7 N a side | Estimated pass, factor 3.7 against 2 |
 | 30 N jolt pulling the door off through the clip | Estimated pass, factor 3.0 against 2; bends 1.85 mm against a limit of 2 |
+| 30 N knock near the antenna's tip, from four diagonal directions | Estimated pass on the cover, factors 2.1 to 3.1 against 2; moves up to 0.63 mm. A poor print could break at about 22 N |
+| 30 N push from the front on the antenna, all taken by the case | **No verdict.** Factor about 2.05 against 2, with a warning that the figure is rough |
 | 15 N snag at the clip's tip | **No verdict.** Factor about 2.9, but it bends too far (3.7 mm) for the figure to be reliable, and a poor print could break at about 14 N |
+
+The antenna, its socket and the screws' grip in the plastic were not part of the knock test. It assumes the cover screws are tight.
 
 Not tested: drops, heat, sweat, thousands of latch cycles, and dance use. The latch should take about 3 N a side to release, worked out from the test's stiffness.
 
@@ -154,12 +174,13 @@ The P2S prints 256 × 256 × 256 mm, so all parts fit on one plate. Use **PETG**
 | Part | On the bed | Walls / infill | Supports |
 |---|---|---|---|
 | Case | Front rim | 4 / 30% | Yes, 2.6 mm tall, from the build plate only |
-| Cover | Face | 4 / 30% | No |
+| Cover, antenna inside | Face | 4 / 30% | No |
+| Cover, antenna on top | Face | **6 / 100%**, for the horn's strength | No |
 | USB cover | Lid | Solid TPU 95A | No |
 | Battery door | Outside | 4 / 60% | No. Keep it flat so the springs do not split along the layers |
 | Belt clip | Side | 5 / 60% | No. Add a brim |
 
-0.4 mm nozzle, 0.2 mm layers, dry filament. The four PETG parts need about 54 g, plus supports. The USB cover needs under 1 g of TPU, on its own plate.
+0.4 mm nozzle, 0.2 mm layers, dry filament. The four PETG parts need about 54 g, or 59 g with the antenna on top, plus supports. The USB cover needs under 1 g of TPU, on its own plate.
 
 ## Parts to buy
 
@@ -186,7 +207,7 @@ The board's own holes are 2.2 mm, which is why the cover uses M2.
 - [ESP32-S3-MINI-1U datasheet](https://www.espressif.com/sites/default/files/documentation/esp32-s3-mini-1_mini-1u_datasheet_en.pdf)
 - KYOCERA AVX 9000352F0: [DigiKey](https://www.digikey.com/en/products/detail/kyocera-avx/9000352F0-AE20L0100/21442793), [datasheet](https://datasheets.kyocera-avx.com/9000352F0.pdf)
 - Adafruit 5444: [DigiKey](https://www.digikey.com/en/products/detail/adafruit-industries-llc/5444/16584003)
-- Taoglas GW.26.0152: [DigiKey](https://www.digikey.com/en/products/result?keywords=GW.26.0152), [datasheet](https://cdn.taoglas.com/datasheets/GW.26.0152.pdf)
+- Taoglas GW.26.0152, not used now: [DigiKey](https://www.digikey.com/en/products/result?keywords=GW.26.0152), [datasheet](https://cdn.taoglas.com/datasheets/GW.26.0152.pdf)
 - Microchip RN-SMA-S-RP: [DigiKey](https://www.digikey.com/en/products/result?keywords=RN-SMA-S-RP)
 - Inventek B24P-W: [DigiKey](https://www.digikey.com/en/products/result?keywords=B24P-W)
 - [Shure ULX-D manual](https://www.manualslib.com/manual/626569/Shure-Ulx-D.html?page=7)
