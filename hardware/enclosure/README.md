@@ -16,7 +16,7 @@ The first two versions: the cover and the case differ; the door, clip and USB co
 | Cover on its own | `stl/cover_internal.stl` | `stl/cover_external.stl` |
 | Case on its own | `stl/case.stl` | `stl/case_external.stl` |
 
-- [`primus_v3_enclosure_drawings.pdf`](primus_v3_enclosure_drawings.pdf): nine sheets to print on paper, covering all four versions. Each has a full-size sheet with dimensions and an exploded view with a parts list. Print on Letter at 100% and check the 50 mm bar
+- [`primus_v3_enclosure_drawings.pdf`](primus_v3_enclosure_drawings.pdf): eleven sheets to print on paper, covering all four versions. Each has a full-size sheet with dimensions and an exploded view with a parts list. The two USB versions also have a wiring sheet (4 and 7). Print on Letter at 100% and check the 50 mm bar
 - `stl/` and `step/`: each part on its own. STLs are already the right way up for the bed
 - `stl/test_*.stl`: four small test-fit pieces. **Print these first**, with `usb_cover.stl`, which should snap into `test_jacks`
 
@@ -86,8 +86,23 @@ AA -  and  USB GND ------------- J5 pin 2
 - Use [SB240](https://www.digikey.com/en/products/detail/smc-diode-solutions/SB240/6022609), 2 A 40 V, DO-15. It loses about 0.5 V at 2 A, so the cells run flat a little sooner.
 - The stripe on each diode points to J5. They are also meant to protect the board if the pack is wired backward.
 - With both connected, the higher voltage carries the load. That is fresh AAs at first, so take them out if you want to use only the USB pack.
-- Use wire no thicker than 1.5 mm outside. It runs flat behind the board, clear of the solder points.
-- Check polarity at the plug with a meter before it goes into J5.
+- Check polarity at the plug with a meter before it goes into J5. Some ready-made JST leads have the colours swapped. Seen from the front, pin 1 (+) is on the left.
+
+**Route.** Sheets 4 and 7 of the [drawings](primus_v3_enclosure_drawings.pdf) show it.
+
+1. Solder red to VBUS and black to GND on the socket board. Seen from the front, GND is the hole at the right end and VBUS is next to it.
+2. AA pack only: pass both wires through the slot into the board bay.
+3. Run them straight down behind the main board, then turn right near the bottom. In the slim pack, stay between two ribs until the ribs get lower.
+4. Put the fuse, diodes, joints and slack in the open corner at the bottom right. The plug goes up into J5 from there.
+
+| Room for the wires, in the 3D model | Slim pack | AA pack |
+|---|---|---|
+| Behind the board | 7.8 mm between ribs, 3.5 mm over them | 2.6 mm |
+| 1.5 mm wire along the whole route | Touches nothing | Touches nothing |
+| Wire to the board's solder points | 1.2 mm or more | 0.8 mm or more |
+| Fuse in the corner, up to 13 × 9 × 3.5 mm | Fits | Fits, with both diodes |
+
+The solder points were taken as 1.6 mm tall, so trim any that stand higher. In the AA pack the diodes and the fuse are too thick to go behind the board. The bends of real wire and the bulk of the joints were not modelled.
 
 ### Checks on these two
 
