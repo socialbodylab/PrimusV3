@@ -1,7 +1,7 @@
 ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION(('exact boundary written by ShapeKit'),'2;1');
-FILE_NAME('body.step','2026-12-24T14:37:08Z',(''),(''),'ShapeKit 9b818382251d','ShapeKit 9b818382251d','');
+FILE_NAME('body.step','2026-12-24T14:42:59Z',(''),(''),'ShapeKit 9b818382251d','ShapeKit 9b818382251d','');
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
 /* Solids only: the assembly tree, notes and surface bodies of a source file are left out. */ENDSEC;
 DATA;

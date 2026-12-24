@@ -53,7 +53,9 @@ To open: squeeze both orange pads, slide the door down 2.6 mm, and swing it. Two
 | Door to case | 0.20 mm a side |
 | Cover to button caps | 0.25 mm |
 | Cover to jacks | 0.17 mm |
-| USB-C plug body (12.4 × 7) to opening | 0.5 mm |
+| Carrier USB-C plug body (12.4 × 7) to opening | 0.5 mm |
+| Feather USB-C opening | 13.2 × 7.8 mm, centred on the port, so 0.4 mm round the same plug |
+| C12 as ordered (8 × 10.5 mm) to cover | 0.30 mm, under a roof 0.6 mm thick |
 | Battery plug to cover / case | 0.65 / 1.96 mm |
 | Case floor to solder tails | 0.80 mm at J5, 1.06 mm at the jacks |
 | Thinnest case wall | 1.0 mm, at the jack recess |
@@ -72,30 +74,37 @@ Not tested: drops, heat, sweat, thousands of latch cycles, and dance use. The la
 ## Check with calipers before printing
 
 1. **Feather height.** Top of the carrier board to the underside of the Feather. The board STEP has 5.93 mm, but ordinary sockets and headers give about 11 mm. For about 11 mm, print `cover_tall` and use M2 × 18 screws; the pack becomes 41.1 mm deep. For anything else, set `stack` in the cover.
-2. Holder size with cells in: 63 across the cells, 58 along them, 16 tall. Also which corner the leads leave from.
-3. Longest solder tail under the board: it must be under 2.6 mm. Trim the Feather's header pins if not.
-4. USB-C cable's plug body: up to 12.4 × 8 mm. The board's part (HCTL) differs from the one in the STEP (HRO).
-5. Jack plug bodies: the jacks are 12.2 mm apart, so up to about 11 mm wide.
-6. Battery plug in J5: it should stick out no more than about 4 mm.
-7. Heat-set inserts: 3.5 mm outside for M2, 5.0 mm for M3.
-8. Belt thickness: up to 5 mm.
+2. **C12 height.** The ordered part (LCSC C128462, Panasonic EEEFK1V101P) is 8 mm across and 10.2 mm tall, up to 10.5. The STEP shows a smaller 6.3 × 5.8 mm part. The cover has a hollow for the tall one. If C12 changes, set `c12_height` in the cover. With `cover_tall` there is plenty of room.
+3. Holder size with cells in: 63 across the cells, 58 along them, 16 tall. Also which corner the leads leave from.
+4. Longest solder tail under the board: it must be under 2.6 mm. Trim the Feather's header pins if not.
+5. USB-C cable's plug body: up to 12.4 × 7 mm fits both ports. The board's part (HCTL) differs from the one in the STEP (HRO).
+6. Jack plug bodies: the jacks are 12.2 mm apart, so up to about 11 mm wide.
+7. Battery plug in J5: it should stick out no more than about 4 mm.
+8. Heat-set inserts: 3.5 mm outside for M2, 5.0 mm for M3.
+9. Belt thickness: up to 5 mm.
+
+The Feather's pin columns look swapped in the PCB to suit a screen-up Feather with its USB at the jack edge. Check that against a real Feather before soldering.
 
 ## Where the numbers come from
 
-- **Measured from the board's STEP and KiCad files** (branch `controller-hardware`, read only): board outline, holes, jacks, USB, switch, J5, screen, buttons, LED, tail lengths. The STEP is older than the last PCB edit, and lacks L1, J3 and the Feather headers.
+- **Measured from the board's STEP and KiCad files** (branch `controller-hardware`, read only): board outline, holes, jacks, USB, switch, J5, screen, buttons, LED, tail lengths. The STEP is older than the last PCB edit, lacks L1, J3 and the Feather headers, and shows the wrong C12.
 - **Looked up:** mic pack sizes, holder size, printer volume, chip ratings, insert hole rule (outside diameter less 0.3 mm).
 - **Assumed:** everything in the caliper list, the screen's visible area (about 15 × 25 mm), switch travel (2 mm), and which way the switch is on.
 
 ## Power findings
 
-- J5 pin 1 is **+**, pin 2 is ground. **There is no reverse-polarity protection and no fuse.** Check polarity with a meter, and put a 2.5 A resettable fuse in the red lead.
+- J5 pin 1 is **+**, pin 2 is ground. The inside of the battery door says `4x AA + / -` and `NO LITHIUM`. **There is no reverse-polarity protection and no fuse.** Check polarity with a meter, and put a 2.5 A resettable fuse in the red lead.
 - Four alkaline or NiMH AAs suit the 2 to 16 V converter. NiMH is better under LED load. The JST-PH plug is rated for 2 A.
 - Do not use 1.5 V lithium AAs. Fresh, they put about 3.6 V on the battery-sense pin, which is its limit.
-- **The slide switch does not turn off USB power.** On a power bank, unplug to switch off. Turn the switch off if USB and cells are both connected.
+- **The slide switch does not turn off USB power.** On a power bank, unplug to switch off.
+- **On a power bank, take the AA cells out.** With both connected, the cells may still carry much of the load, so the bank may not save them and could switch itself off. This was read from the circuit, not measured.
+- **Firmware loads through the Feather's own USB-C**, at the top beside the jacks. The carrier's USB-C at the bottom has no data connection to the Feather. A dust plug can cover the top port in use.
 - About 0.6 mA still flows from the cells when switched off, so take them out for storage.
 - Many power banks shut off at low current. Pick one with an always-on or low-current mode.
 - The board senses battery voltage on A5, while current firmware reads A4. This board needs its own firmware profile before the battery reading is right.
 - There is no cable exit for J3.
+- C12 as ordered is too big for its footprint: its 8.3 mm base would overlap C4 (by about 0.4 mm) and just touch C6. Fix that on the board, not in the case.
+- There is copper on both layers under the Feather's antenna. The case keeps metal away from that end: the nearest screw is about 8 mm off and the cells about 11 mm behind.
 
 ## Printing (Bambu Lab P2S)
 
@@ -123,7 +132,7 @@ The P2S prints 256 × 256 × 256 mm, so all parts fit on one plate. Use **PETG**
 | 2 | M3 heat-set inserts, 5 outside × 4 long |
 | 1 | 2 mm steel rod, 64 mm |
 | 1 | Thin double-sided tape, under 0.4 mm |
-| | Optional: 3 mm light pipe, 2.5 mm cable ties, 20 mm hook-and-loop strap |
+| | Optional: USB-C dust plug, 3 mm light pipe, 2.5 mm cable ties, 20 mm hook-and-loop strap |
 
 The board's own holes are 2.2 mm, which is why the cover uses M2.
 
@@ -136,4 +145,5 @@ The board's own holes are 2.2 mm, which is why the cover uses M2.
 - [TI TPS63070](https://www.ti.com/product/TPS63070)
 - [HUSB238 settings](https://done.land/components/power/powersupplies/usb/usbtriggers/husb238/)
 - [Heat-set insert holes](https://medesignlab.me.wisc.edu/?p=162)
+- [C12, LCSC C128462](https://www.lcsc.com/product-detail/C128462.html) and [a sibling part listing 10.5 mm maximum height](https://www.lcsc.com/product-detail/C401726.html)
 - [JST-PH rating](https://www.lcsc.com/product-detail/C173752.html)
