@@ -16,6 +16,7 @@ The first two versions: the cover and the case differ; the door, clip and USB co
 | Cover on its own | `stl/cover_internal.stl` | `stl/cover_external.stl` |
 | Case on its own | `stl/case.stl` | `stl/case_external.stl` |
 
+- [`primus_v3_enclosure_drawings.pdf`](primus_v3_enclosure_drawings.pdf): nine sheets to print on paper, covering all four versions. Each has a full-size sheet with dimensions and an exploded view with a parts list. Print on Letter at 100% and check the 50 mm bar
 - `stl/` and `step/`: each part on its own. STLs are already the right way up for the bed
 - `stl/test_*.stl`: four small test-fit pieces. **Print these first**, with `usb_cover.stl`, which should snap into `test_jacks`
 
